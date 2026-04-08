@@ -82,11 +82,11 @@ public static class TdsTokenType
 
     /// <summary>
     /// Determines the token length class based on the MS-TDS token type byte encoding.
-    /// The top nibble bits encode the length class:
-    ///   - Fixed-length tokens (DONE/DONEPROC/DONEINPROC = 8 bytes, OFFSET = 4 bytes, RETURNSTATUS = 4 bytes)
-    ///   - Zero-length tokens
-    ///   - Variable-length tokens with 2-byte length prefix
-    ///   - Special tokens (COLMETADATA, ROW, NBCROW, ALTROW, FEATUREEXTACK, DATACLASSIFICATION) that need custom parsing
+    /// Token body sizes:
+    ///   - Fixed 4-byte: OFFSET, RETURNSTATUS
+    ///   - Fixed 8-byte: DONE, DONEPROC, DONEINPROC, PROCID (legacy 4-byte DBID + 4-byte PROCID)
+    ///   - Variable-length with 2-byte unsigned short prefix: most metadata/info tokens
+    ///   - Special tokens (COLMETADATA, ROW, NBCROW, etc.) that need custom/context-dependent parsing
     /// </summary>
     public static TokenLengthClass GetLengthClass(byte token) =>
         token switch
@@ -165,6 +165,7 @@ public static class TdsTokenParser
                     if (pos + 8 <= end)
                     {
                         ushort status = (ushort)(payload[pos] | (payload[pos + 1] << 8));
+                        // CurCmd: the current SQL command type being completed
                         ushort curCmd = (ushort)(payload[pos + 2] | (payload[pos + 3] << 8));
                         // DoneRowCount is 8 bytes in TDS 7.2+; read lower 4 for display
                         long rowCount = (uint)(payload[pos + 4] | (payload[pos + 5] << 8)
