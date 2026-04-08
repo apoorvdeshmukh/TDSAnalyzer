@@ -179,7 +179,7 @@ public sealed class TdsProxy
     private void LogPayload(TdsPacketHeader header, byte[] buffer, int offset, int length, PacketDirection direction)
     {
         // SQL Batch: extract SQL text
-        if (header.Type == 0x01)
+        if (header.Type == (byte)TdsPacketType.SqlBatch)
         {
             string? sql = TdsTokenParser.ExtractSqlBatchText(buffer, offset, length);
             if (sql is not null)
@@ -187,10 +187,59 @@ public sealed class TdsProxy
         }
 
         // Tabular Result: parse tokens
-        if (header.Type == 0x04)
+        if (header.Type == (byte)TdsPacketType.TabularResult)
         {
             foreach (string tokenDesc in TdsTokenParser.ParseTabularResult(buffer, offset, length))
                 Console.WriteLine(tokenDesc);
+        }
+
+        // PreLogin: parse options
+        if (header.Type == (byte)TdsPacketType.PreLogin)
+        {
+            foreach (string optDesc in TdsTokenParser.ParsePreLogin(buffer, offset, length))
+                Console.WriteLine(optDesc);
+        }
+
+        // RPC Request: show a brief summary
+        if (header.Type == (byte)TdsPacketType.RpcRequest)
+        {
+            Console.WriteLine($"  RPC Request payload: {length} bytes");
+        }
+
+        // Attention: no payload data expected
+        if (header.Type == (byte)TdsPacketType.Attention)
+        {
+            Console.WriteLine("  Attention signal (cancel request)");
+        }
+
+        // Bulk Load: show payload size
+        if (header.Type == (byte)TdsPacketType.BulkLoad)
+        {
+            Console.WriteLine($"  Bulk Load payload: {length} bytes");
+        }
+
+        // Transaction Manager Request: show payload size
+        if (header.Type == (byte)TdsPacketType.TransactionManagerRequest)
+        {
+            Console.WriteLine($"  Transaction Manager Request payload: {length} bytes");
+        }
+
+        // Login7: show payload size
+        if (header.Type == (byte)TdsPacketType.Login7)
+        {
+            Console.WriteLine($"  Login7 payload: {length} bytes");
+        }
+
+        // SSPI: show payload size
+        if (header.Type == (byte)TdsPacketType.Sspi)
+        {
+            Console.WriteLine($"  SSPI payload: {length} bytes");
+        }
+
+        // Federated Auth Token: show payload size
+        if (header.Type == (byte)TdsPacketType.FederatedAuthToken)
+        {
+            Console.WriteLine($"  Federated Auth Token payload: {length} bytes");
         }
 
         // Verbose hex dump
