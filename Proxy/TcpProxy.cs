@@ -22,7 +22,35 @@ public sealed class ProxyOptions
     public string ServerHost { get; init; } = "localhost";
     public int ServerPort { get; init; } = 1433;
     public bool Verbose { get; init; }
+    public bool HexDump { get; init; }
     public string? DumpFile { get; init; }
+    public string? LogFile { get; init; }
+    public bool Passthrough { get; init; }
+}
+
+/// <summary>
+/// Writes lines to both the console and an optional per-connection text log file.
+/// Thread-safe for concurrent C→S / S→C writers via internal lock.
+/// </summary>
+sealed class ConnectionLogger : IDisposable
+{
+    private readonly StreamWriter? _writer;
+    private readonly object _lock = new();
+
+    public ConnectionLogger(string? logPath)
+    {
+        if (logPath is not null)
+            _writer = new StreamWriter(logPath, append: false, encoding: System.Text.Encoding.UTF8) { AutoFlush = true };
+    }
+
+    public void WriteLine(string line)
+    {
+        Console.WriteLine(line);
+        if (_writer is not null)
+            lock (_lock) { _writer.WriteLine(line); }
+    }
+
+    public void Dispose() => _writer?.Dispose();
 }
 
 /// <summary>
@@ -34,7 +62,7 @@ public sealed class TdsProxy
     private readonly ProxyOptions _options;
     private TcpListener? _listener;
     private readonly CancellationToken _cancellationToken;
-    private FileStream? _dumpStream;
+    private int _connectionCounter;
 
     public TdsProxy(ProxyOptions options, CancellationToken cancellationToken)
     {
@@ -45,15 +73,15 @@ public sealed class TdsProxy
     public async Task RunAsync()
     {
         if (_options.DumpFile is not null)
-        {
-            _dumpStream = new FileStream(_options.DumpFile, FileMode.Create, FileAccess.Write, FileShare.Read);
-            Console.WriteLine($"[INFO] Dumping raw packets to: {_options.DumpFile}");
-        }
+            Console.WriteLine($"[INFO] Per-connection dump files will be written to: {_options.DumpFile} (e.g. capture_001.tdscap)");
+        if (_options.LogFile is not null)
+            Console.WriteLine($"[INFO] Per-connection log files will be written to: {_options.LogFile} (e.g. capture_001.txt)");
 
         _listener = new TcpListener(IPAddress.Any, _options.ListenPort);
         _listener.Start();
         Console.WriteLine($"[INFO] TDSAnalyzer listening on port {_options.ListenPort}");
         Console.WriteLine($"[INFO] Forwarding to {_options.ServerHost}:{_options.ServerPort}");
+        Console.WriteLine($"[INFO] Mode: {(_options.Passthrough ? "passthrough (raw forwarding with best-effort parsing)" : "inspect (TDS-aware forwarding)")}");
         Console.WriteLine($"[INFO] Press Ctrl+C to stop.");
         Console.WriteLine();
 
@@ -71,26 +99,45 @@ public sealed class TdsProxy
                     break;
                 }
 
+                int connId = Interlocked.Increment(ref _connectionCounter);
                 // Handle each connection on a background task
-                _ = Task.Run(() => HandleConnectionAsync(client), _cancellationToken);
+                _ = Task.Run(() => HandleConnectionAsync(client, connId), _cancellationToken);
             }
         }
         finally
         {
             _listener.Stop();
-            _dumpStream?.Dispose();
             Console.WriteLine("[INFO] Proxy stopped.");
         }
     }
 
-    private async Task HandleConnectionAsync(TcpClient clientTcp)
+    private async Task HandleConnectionAsync(TcpClient clientTcp, int connId)
     {
+        string connTag = $"Conn#{connId:D3}";
         string clientEndpoint = clientTcp.Client.RemoteEndPoint?.ToString() ?? "unknown";
-        Console.WriteLine($"[{Timestamp()}] New connection from {clientEndpoint}");
 
+        // Create per-connection log file if --log was specified
+        string? logPath = _options.LogFile is not null ? GetPerConnectionPath(_options.LogFile, connId) : null;
+        using var log = new ConnectionLogger(logPath);
+
+        log.WriteLine($"[{Timestamp()}] [{connTag}] New connection from {clientEndpoint}");
+
+        FileStream? dumpStream = null;
+        SemaphoreSlim? dumpLock = null;
         TcpClient? serverTcp = null;
         try
         {
+            // Create per-connection dump file if --dump was specified
+            if (_options.DumpFile is not null)
+            {
+                string dumpPath = GetPerConnectionPath(_options.DumpFile, connId);
+                dumpStream = new FileStream(dumpPath, FileMode.Create, FileAccess.Write, FileShare.Read);
+                dumpLock = new SemaphoreSlim(1, 1);
+                log.WriteLine($"[{Timestamp()}] [{connTag}] Dumping to: {dumpPath}");
+            }
+            if (logPath is not null)
+                log.WriteLine($"[{Timestamp()}] [{connTag}] Logging to: {logPath}");
+
             serverTcp = new TcpClient();
             await serverTcp.ConnectAsync(_options.ServerHost, _options.ServerPort, _cancellationToken);
 
@@ -98,27 +145,47 @@ public sealed class TdsProxy
             using NetworkStream serverStream = serverTcp.GetStream();
 
             // Run both forwarding directions concurrently
-            Task clientToServer = ForwardAsync(clientStream, serverStream, PacketDirection.ClientToServer);
-            Task serverToClient = ForwardAsync(serverStream, clientStream, PacketDirection.ServerToClient);
+            Task clientToServer, serverToClient;
+            if (_options.Passthrough)
+            {
+                clientToServer = ForwardPassthroughAsync(clientStream, serverStream, PacketDirection.ClientToServer, connTag, dumpStream, dumpLock, log);
+                serverToClient = ForwardPassthroughAsync(serverStream, clientStream, PacketDirection.ServerToClient, connTag, dumpStream, dumpLock, log);
+            }
+            else
+            {
+                clientToServer = ForwardAsync(clientStream, serverStream, PacketDirection.ClientToServer, connTag, dumpStream, dumpLock, log);
+                serverToClient = ForwardAsync(serverStream, clientStream, PacketDirection.ServerToClient, connTag, dumpStream, dumpLock, log);
+            }
 
             await Task.WhenAny(clientToServer, serverToClient);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            Console.WriteLine($"[{Timestamp()}] Connection error ({clientEndpoint}): {ex.Message}");
+            log.WriteLine($"[{Timestamp()}] [{connTag}] Connection error ({clientEndpoint}): {ex.Message}");
         }
         finally
         {
             serverTcp?.Dispose();
             clientTcp.Dispose();
-            Console.WriteLine($"[{Timestamp()}] Connection closed: {clientEndpoint}");
+            dumpStream?.Dispose();
+            dumpLock?.Dispose();
+            log.WriteLine($"[{Timestamp()}] [{connTag}] Connection closed: {clientEndpoint}");
         }
     }
 
-    private async Task ForwardAsync(NetworkStream source, NetworkStream destination, PacketDirection direction)
+    private static string GetPerConnectionPath(string basePath, int connId)
+    {
+        string dir = Path.GetDirectoryName(basePath) ?? ".";
+        string name = Path.GetFileNameWithoutExtension(basePath);
+        string ext = Path.GetExtension(basePath);
+        return Path.Combine(dir, $"{name}_{connId:D3}{ext}");
+    }
+
+    private async Task ForwardAsync(NetworkStream source, NetworkStream destination, PacketDirection direction, string connTag, FileStream? dumpStream, SemaphoreSlim? dumpLock, ConnectionLogger log)
     {
         // Buffer large enough for a maximum-size TDS packet (65535 bytes)
         byte[] buffer = new byte[65535];
+        var assembler = new TdsMessageAssembler();
         try
         {
             while (!_cancellationToken.IsCancellationRequested)
@@ -150,19 +217,29 @@ public sealed class TdsProxy
                         break; // Truncated packet / connection closed
                 }
 
-                string dirLabel = direction == PacketDirection.ClientToServer ? "CLIENT → SERVER" : "SERVER → CLIENT";
-                Console.WriteLine($"[{Timestamp()}] {dirLabel} | {header}");
+                string dirLabel = direction == PacketDirection.ClientToServer ? "CLIENT --> SERVER" : "SERVER --> CLIENT";
+                log.WriteLine($"[{Timestamp()}] [{connTag}] {dirLabel} | {header}");
 
-                // Deep-inspect payload
+                // Deep-inspect payload via message assembler (handles multi-packet messages)
                 if (payloadLength > 0)
                 {
-                    LogPayload(header, buffer, TdsPacketHeader.HeaderSize, payloadLength, direction);
+                    foreach (string line in assembler.ProcessPacket(header, buffer, TdsPacketHeader.HeaderSize, payloadLength))
+                        log.WriteLine($"  [{connTag}] {line}");
+                }
+
+                // Hex dump (only with --hex)
+                if (_options.HexDump && payloadLength > 0)
+                {
+                    log.WriteLine($"  [{connTag}] Hex dump:");
+                    WriteHexDump(buffer, TdsPacketHeader.HeaderSize, payloadLength, log);
                 }
 
                 // Dump raw packet to file if requested
-                if (_dumpStream is not null)
+                if (dumpStream is not null && dumpLock is not null)
                 {
-                    await WriteDumpEntryAsync(_dumpStream, direction, buffer.AsMemory(0, totalLength));
+                    await dumpLock.WaitAsync(_cancellationToken);
+                    try { await WriteDumpEntryAsync(dumpStream, direction, buffer.AsMemory(0, totalLength)); }
+                    finally { dumpLock.Release(); }
                 }
 
                 // Forward to the other side
@@ -176,81 +253,125 @@ public sealed class TdsProxy
         }
     }
 
-    private void LogPayload(TdsPacketHeader header, byte[] buffer, int offset, int length, PacketDirection direction)
+    /// <summary>
+    /// Pure-proxy forwarding: reads raw chunks from <paramref name="source"/>, writes them
+    /// immediately to <paramref name="destination"/>, and performs best-effort TDS packet
+    /// reassembly and parsing on the side. Parsing never delays forwarding.
+    /// </summary>
+    private async Task ForwardPassthroughAsync(NetworkStream source, NetworkStream destination, PacketDirection direction, string connTag, FileStream? dumpStream, SemaphoreSlim? dumpLock, ConnectionLogger log)
     {
-        // SQL Batch: extract SQL text
-        if (header.Type == (byte)TdsPacketType.SqlBatch)
-        {
-            string? sql = TdsTokenParser.ExtractSqlBatchText(buffer, offset, length);
-            if (sql is not null)
-                Console.WriteLine($"  SQL: {sql}");
-        }
+        byte[] readBuffer = new byte[65536];
+        byte[] reassemblyBuffer = new byte[262144]; // 256 KB for TDS packet reassembly
+        int reassemblyLen = 0;
+        var assembler = new TdsMessageAssembler();
 
-        // Tabular Result: parse tokens
-        if (header.Type == (byte)TdsPacketType.TabularResult)
+        try
         {
-            foreach (string tokenDesc in TdsTokenParser.ParseTabularResult(buffer, offset, length))
-                Console.WriteLine(tokenDesc);
-        }
+            while (!_cancellationToken.IsCancellationRequested)
+            {
+                int bytesRead = await source.ReadAsync(readBuffer.AsMemory(), _cancellationToken);
+                if (bytesRead == 0)
+                    break;
 
-        // PreLogin: parse options
-        if (header.Type == (byte)TdsPacketType.PreLogin)
-        {
-            foreach (string optDesc in TdsTokenParser.ParsePreLogin(buffer, offset, length))
-                Console.WriteLine(optDesc);
-        }
+                // Forward immediately — zero processing delay
+                await destination.WriteAsync(readBuffer.AsMemory(0, bytesRead), _cancellationToken);
+                await destination.FlushAsync(_cancellationToken);
 
-        // RPC Request: show a brief summary
-        if (header.Type == (byte)TdsPacketType.RpcRequest)
-        {
-            Console.WriteLine($"  RPC Request payload: {length} bytes");
-        }
+                // Dump raw chunk to file if requested
+                if (dumpStream is not null && dumpLock is not null)
+                {
+                    await dumpLock.WaitAsync(_cancellationToken);
+                    try { await WriteDumpEntryAsync(dumpStream, direction, readBuffer.AsMemory(0, bytesRead)); }
+                    finally { dumpLock.Release(); }
+                }
 
-        // Attention: no payload data expected
-        if (header.Type == (byte)TdsPacketType.Attention)
-        {
-            Console.WriteLine("  Attention signal (cancel request)");
+                // Best-effort: accumulate bytes and try to parse complete TDS packets
+                reassemblyLen = AccumulateAndParseTds(readBuffer, bytesRead, reassemblyBuffer, reassemblyLen, direction, connTag, assembler, log);
+            }
         }
-
-        // Bulk Load: show payload size
-        if (header.Type == (byte)TdsPacketType.BulkLoad)
+        catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
         {
-            Console.WriteLine($"  Bulk Load payload: {length} bytes");
-        }
-
-        // Transaction Manager Request: show payload size
-        if (header.Type == (byte)TdsPacketType.TransactionManagerRequest)
-        {
-            Console.WriteLine($"  Transaction Manager Request payload: {length} bytes");
-        }
-
-        // Login7: show payload size
-        if (header.Type == (byte)TdsPacketType.Login7)
-        {
-            Console.WriteLine($"  Login7 payload: {length} bytes");
-        }
-
-        // SSPI: show payload size
-        if (header.Type == (byte)TdsPacketType.Sspi)
-        {
-            Console.WriteLine($"  SSPI payload: {length} bytes");
-        }
-
-        // Federated Auth Token: show payload size
-        if (header.Type == (byte)TdsPacketType.FederatedAuthToken)
-        {
-            Console.WriteLine($"  Federated Auth Token payload: {length} bytes");
-        }
-
-        // Verbose hex dump
-        if (_options.Verbose)
-        {
-            Console.WriteLine("  Hex dump:");
-            WriteHexDump(buffer, offset, length);
+            // Normal on connection close or cancellation
         }
     }
 
-    private static void WriteHexDump(byte[] data, int offset, int length)
+    /// <summary>
+    /// Appends raw bytes to <paramref name="reassemblyBuffer"/>, then extracts and logs
+    /// any complete TDS packets found. Returns the number of leftover bytes still in the
+    /// reassembly buffer (partial packet waiting for more data).
+    /// </summary>
+    private int AccumulateAndParseTds(byte[] data, int dataLength, byte[] reassemblyBuffer, int reassemblyLen, PacketDirection direction, string connTag, TdsMessageAssembler assembler, ConnectionLogger log)
+    {
+        // Append new data to the reassembly buffer
+        if (reassemblyLen + dataLength > reassemblyBuffer.Length)
+        {
+            // Overflow — discard buffer and reset (should not happen with well-framed TDS)
+            log.WriteLine($"  [{connTag}] [WARN] Reassembly buffer overflow, resetting ({direction})");
+            reassemblyLen = 0;
+        }
+        Array.Copy(data, 0, reassemblyBuffer, reassemblyLen, dataLength);
+        reassemblyLen += dataLength;
+
+        // Extract complete TDS packets
+        int consumed = 0;
+        while (consumed + TdsPacketHeader.HeaderSize <= reassemblyLen)
+        {
+            var header = TdsPacketHeader.TryParse(reassemblyBuffer.AsSpan(consumed, TdsPacketHeader.HeaderSize));
+            if (header is null)
+            {
+                // Cannot parse header at all — reset
+                return 0;
+            }
+
+            // Validate the header looks like a legitimate TDS packet
+            if (!IsKnownTdsType(header.Type) || header.Length < TdsPacketHeader.HeaderSize || header.Length > 65535)
+            {
+                string dirLabel = direction == PacketDirection.ClientToServer ? "CLIENT --> SERVER" : "SERVER --> CLIENT";
+                // Detect TLS ApplicationData (0x17) — this is the encrypted Login7/SSPI payload
+                if (header.Type == 0x17)
+                    log.WriteLine($"[{Timestamp()}] [{connTag}] {dirLabel} | TLS ApplicationData (encrypted Login7/SSPI) — {reassemblyLen - consumed} bytes");
+                else
+                    log.WriteLine($"[{Timestamp()}] [{connTag}] {dirLabel} | [PARSE] Unrecognized data (type=0x{header.Type:X2}, len={header.Length}), skipping until resync");
+                return 0;
+            }
+
+            int totalLength = header.Length;
+            if (consumed + totalLength > reassemblyLen)
+                break; // Incomplete packet — wait for more data
+
+            // Complete TDS packet found — log it
+            string dir = direction == PacketDirection.ClientToServer ? "CLIENT --> SERVER" : "SERVER --> CLIENT";
+            log.WriteLine($"[{Timestamp()}] [{connTag}] {dir} | {header}");
+
+            int payloadLength = totalLength - TdsPacketHeader.HeaderSize;
+            if (payloadLength > 0)
+            {
+                try
+                {
+                    foreach (string line in assembler.ProcessPacket(header, reassemblyBuffer, consumed + TdsPacketHeader.HeaderSize, payloadLength))
+                        log.WriteLine($"  [{connTag}] {line}");
+                }
+                catch
+                {
+                    // Best-effort parsing — swallow errors without affecting the proxy
+                }
+            }
+
+            consumed += totalLength;
+        }
+
+        // Compact: shift unconsumed bytes to front of buffer
+        int remaining = reassemblyLen - consumed;
+        if (consumed > 0 && remaining > 0)
+            Buffer.BlockCopy(reassemblyBuffer, consumed, reassemblyBuffer, 0, remaining);
+
+        return remaining;
+    }
+
+    private static bool IsKnownTdsType(byte type) =>
+        type is >= 0x01 and <= 0x12;
+
+    private static void WriteHexDump(byte[] data, int offset, int length, ConnectionLogger log)
     {
         const int bytesPerLine = 16;
         for (int i = 0; i < length; i += bytesPerLine)
@@ -258,7 +379,7 @@ public sealed class TdsProxy
             int lineLen = Math.Min(bytesPerLine, length - i);
             string hex = string.Join(" ", data.Skip(offset + i).Take(lineLen).Select(b => $"{b:X2}"));
             string ascii = new string(data.Skip(offset + i).Take(lineLen).Select(b => b >= 32 && b < 127 ? (char)b : '.').ToArray());
-            Console.WriteLine($"    {i:X4}  {hex,-47}  {ascii}");
+            log.WriteLine($"    {i:X4}  {hex,-47}  {ascii}");
         }
     }
 
@@ -297,5 +418,5 @@ public sealed class TdsProxy
     }
 
     private static string Timestamp() =>
-        DateTime.Now.ToString("HH:mm:ss.fff");
+        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff");
 }

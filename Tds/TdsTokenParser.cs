@@ -142,11 +142,15 @@ public static class TdsTokenParser
     /// <summary>
     /// Parses tokens from a Tabular Result packet payload and returns
     /// human-readable descriptions of each token found.
+    /// Tracks COLMETADATA to decode ROW/NBCROW tokens and format result sets.
     /// </summary>
     public static IEnumerable<string> ParseTabularResult(byte[] payload, int offset, int length)
     {
         int end = offset + length;
         int pos = offset;
+        List<ColumnInfo>? currentColumns = null;
+        List<string?[]> pendingRows = new();
+
         while (pos < end)
         {
             byte token = payload[pos];
@@ -162,6 +166,14 @@ public static class TdsTokenParser
                 case TdsTokenType.DoneProc:
                 case TdsTokenType.DoneInProc:
                 {
+                    // Flush any pending result set rows before the DONE marker
+                    if (currentColumns is not null && pendingRows.Count > 0)
+                    {
+                        foreach (var line in TdsColumnParser.FormatResultSetTable(currentColumns, pendingRows))
+                            yield return line;
+                        pendingRows.Clear();
+                    }
+
                     if (pos + 8 <= end)
                     {
                         ushort status = (ushort)(payload[pos] | (payload[pos + 1] << 8));
@@ -333,7 +345,8 @@ public static class TdsTokenParser
                         }
                         uint dataLen = (uint)(payload[pos] | (payload[pos + 1] << 8) | (payload[pos + 2] << 16) | (payload[pos + 3] << 24));
                         pos += 4;
-                        yield return $"    Feature: 0x{featureId:X2} | DataLength: {dataLen}";
+                        string featureName = GetFeatureIdName(featureId);
+                        yield return $"    Feature: {featureName} (0x{featureId:X2}) | DataLength: {dataLen}";
                         pos += (int)dataLen;
                     }
                     break;
@@ -375,18 +388,35 @@ public static class TdsTokenParser
                 // ── COLMETADATA (special complex structure) ─────────────────
                 case TdsTokenType.ColMetadata:
                 {
+                    // Flush any pending result set from a previous COLMETADATA
+                    if (currentColumns is not null && pendingRows.Count > 0)
+                    {
+                        foreach (var line in TdsColumnParser.FormatResultSetTable(currentColumns, pendingRows))
+                            yield return line;
+                    }
+                    pendingRows.Clear();
+
                     if (pos + 2 > end) { yield return $"  Token: {tokenName} (0x{token:X2}) [truncated]"; yield break; }
                     ushort colCount = (ushort)(payload[pos] | (payload[pos + 1] << 8));
                     if (colCount == 0xFFFF)
                     {
                         yield return $"  Token: {tokenName} (0x{token:X2}) — no metadata (0xFFFF)";
                         pos += 2;
+                        currentColumns = null;
                     }
                     else
                     {
-                        yield return $"  Token: {tokenName} (0x{token:X2}) — {colCount} column(s)";
-                        // Cannot parse the variable-length column definitions without full type info
-                        yield break;
+                        // pos points at colCount; ParseColMetadata reads from there
+                        var (columns, bytesConsumed) = TdsColumnParser.ParseColMetadata(payload, pos, end);
+                        pos += bytesConsumed;
+                        currentColumns = columns;
+
+                        var colDescs = columns.Select(c =>
+                            c.Precision > 0 ? $"{c.Name} ({c.TypeName}({c.Precision},{c.Scale}))"
+                            : c.MaxLength > 0 && c.MaxLength != 0xFFFF ? $"{c.Name} ({c.TypeName}({c.MaxLength}))"
+                            : c.MaxLength == 0xFFFF || c.MaxLength == -1 ? $"{c.Name} ({c.TypeName}(max))"
+                            : $"{c.Name} ({c.TypeName})");
+                        yield return $"  Token: {tokenName} (0x{token:X2}) — {colCount} column(s): {string.Join(", ", colDescs)}";
                     }
                     break;
                 }
@@ -396,9 +426,26 @@ public static class TdsTokenParser
                 case TdsTokenType.NbcRow:
                 case TdsTokenType.AltRow:
                 {
-                    yield return $"  Token: {tokenName} (0x{token:X2}) — data row";
-                    // Cannot parse without column metadata context
-                    yield break;
+                    if (currentColumns is null || currentColumns.Count == 0)
+                    {
+                        yield return $"  Token: {tokenName} (0x{token:X2}) — data row (no column metadata to decode)";
+                        // Cannot parse without column metadata context
+                        // Flush any pending rows
+                        if (currentColumns is not null && pendingRows.Count > 0)
+                        {
+                            foreach (var line in TdsColumnParser.FormatResultSetTable(currentColumns, pendingRows))
+                                yield return line;
+                            pendingRows.Clear();
+                        }
+                        yield break;
+                    }
+
+                    var (values, bytesConsumed2) = token == TdsTokenType.NbcRow
+                        ? TdsColumnParser.ReadNbcRow(payload, pos, end, currentColumns)
+                        : TdsColumnParser.ReadRow(payload, pos, end, currentColumns);
+                    pos += bytesConsumed2;
+                    pendingRows.Add(values);
+                    break;
                 }
 
                 // ── DATACLASSIFICATION (special — complex nested structure) ──
@@ -440,6 +487,13 @@ public static class TdsTokenParser
                 }
             }
         }
+
+        // Flush any remaining rows at end of payload
+        if (currentColumns is not null && pendingRows.Count > 0)
+        {
+            foreach (var line in TdsColumnParser.FormatResultSetTable(currentColumns, pendingRows))
+                yield return line;
+        }
     }
 
     /// <summary>
@@ -473,15 +527,153 @@ public static class TdsTokenParser
     }
 
     /// <summary>
+    /// Parses a Login7 packet payload and returns descriptions of key fields.
+    /// MS-TDS 2.2.6.4 LOGIN7
+    /// </summary>
+    public static IEnumerable<string> ParseLogin7(byte[] payload, int offset, int length)
+    {
+        if (length < 94)
+        {
+            yield return $"  Login7 payload: {length} bytes [too short]";
+            yield break;
+        }
+
+        int end = offset + length;
+
+        // Fixed header fields (all little-endian)
+        uint totalLength = BitConverter.ToUInt32(payload, offset);
+        uint tdsVersion = BitConverter.ToUInt32(payload, offset + 4);
+        uint packetSize = BitConverter.ToUInt32(payload, offset + 8);
+        uint clientProgVer = BitConverter.ToUInt32(payload, offset + 12);
+        uint clientPid = BitConverter.ToUInt32(payload, offset + 16);
+        uint connectionId = BitConverter.ToUInt32(payload, offset + 20);
+        byte optionFlags1 = payload[offset + 24];
+        byte optionFlags2 = payload[offset + 25];
+        byte typeFlags = payload[offset + 26];
+        byte optionFlags3 = payload[offset + 27];
+        uint clientTimeZone = BitConverter.ToUInt32(payload, offset + 28);
+        uint clientLcid = BitConverter.ToUInt32(payload, offset + 32);
+
+        string tdsVerStr = tdsVersion switch
+        {
+            0x74000004 => "7.4 (SQL 2012+)",
+            0x730B0003 => "7.3B (SQL 2008R2)",
+            0x730A0003 => "7.3A (SQL 2008)",
+            0x72090002 => "7.2 (SQL 2005)",
+            0x71000001 => "7.1 (SQL 2000)",
+            _ => $"0x{tdsVersion:X8}"
+        };
+
+        yield return $"  Login7: TDS Version={tdsVerStr} | PacketSize={packetSize} | ClientPID={clientPid}";
+
+        // Variable-length data offsets (each is 2-byte offset + 2-byte length from offset+36)
+        // The offsets are relative to the start of the Login7 payload
+        string ReadUcs2(int fieldOffset, int fieldLen)
+        {
+            if (fieldLen == 0) return "";
+            int absOff = offset + fieldOffset;
+            int byteLen = fieldLen * 2;
+            if (absOff + byteLen > end) return "[truncated]";
+            return Encoding.Unicode.GetString(payload, absOff, byteLen);
+        }
+
+        ushort ReadUInt16(int pos) => (ushort)(payload[pos] | (payload[pos + 1] << 8));
+
+        // Offset/length pairs start at offset+36, each pair is 4 bytes (2 offset + 2 length)
+        int pairBase = offset + 36;
+        // ibHostName/cchHostName
+        string hostName = ReadUcs2(ReadUInt16(pairBase), ReadUInt16(pairBase + 2));
+        // ibUserName/cchUserName
+        string userName = ReadUcs2(ReadUInt16(pairBase + 4), ReadUInt16(pairBase + 6));
+        // ibPassword/cchPassword — skip display (security)
+        // ibAppName/cchAppName
+        string appName = ReadUcs2(ReadUInt16(pairBase + 12), ReadUInt16(pairBase + 14));
+        // ibServerName/cchServerName
+        string serverName = ReadUcs2(ReadUInt16(pairBase + 16), ReadUInt16(pairBase + 18));
+        // ibUnused/cbUnused (extension pointer at offset+36+20)
+        ushort extOffset = ReadUInt16(pairBase + 20);
+        ushort extLength = ReadUInt16(pairBase + 22);
+        // ibCltIntName/cchCltIntName
+        string clientIntName = ReadUcs2(ReadUInt16(pairBase + 24), ReadUInt16(pairBase + 26));
+        // ibLanguage/cchLanguage
+        string language = ReadUcs2(ReadUInt16(pairBase + 28), ReadUInt16(pairBase + 30));
+        // ibDatabase/cchDatabase
+        string database = ReadUcs2(ReadUInt16(pairBase + 32), ReadUInt16(pairBase + 34));
+
+        if (hostName.Length > 0) yield return $"    HostName: {hostName}";
+        if (userName.Length > 0) yield return $"    UserName: {userName}";
+        if (appName.Length > 0) yield return $"    AppName: {appName}";
+        if (serverName.Length > 0) yield return $"    ServerName: {serverName}";
+        if (clientIntName.Length > 0) yield return $"    ClientInterface: {clientIntName}";
+        if (language.Length > 0) yield return $"    Language: {language}";
+        if (database.Length > 0) yield return $"    Database: {database}";
+
+        // OptionFlags summary
+        bool intSecurity = (optionFlags2 & 0x80) != 0;
+        if (intSecurity) yield return "    Authentication: Integrated (SSPI)";
+
+        // FeatureExt — the Extension field (ibExtension/cbExtension) at pairBase+20
+        // If cbExtension > 0, it points to a 4-byte offset (relative to payload start) 
+        // that itself points to the FeatureExt data.
+        // Per MS-TDS: ibExtension points to a DWORD (ibFeatureExtLong) followed by extension data.
+        if (extLength > 0 && extOffset > 0)
+        {
+            int extAbs = offset + extOffset;
+            if (extAbs + 4 <= end)
+            {
+                uint featureExtOffset = BitConverter.ToUInt32(payload, extAbs);
+                int fePos = offset + (int)featureExtOffset;
+                if (fePos > 0 && fePos < end)
+                {
+                    yield return "    FeatureExt:";
+                    while (fePos < end)
+                    {
+                        byte featureId = payload[fePos];
+                        fePos++;
+                        if (featureId == 0xFF)
+                            break;
+                        if (fePos + 4 > end)
+                        {
+                            yield return $"      Feature: {GetFeatureIdName(featureId)} (0x{featureId:X2}) [truncated]";
+                            break;
+                        }
+                        uint dataLen = BitConverter.ToUInt32(payload, fePos);
+                        fePos += 4;
+                        string featureName = GetFeatureIdName(featureId);
+                        yield return $"      Feature: {featureName} (0x{featureId:X2}) | DataLength: {dataLen}";
+                        fePos += (int)dataLen;
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
     /// Parses a PreLogin packet payload and returns descriptions of each option.
     /// </summary>
     public static IEnumerable<string> ParsePreLogin(byte[] payload, int offset, int length)
     {
-        int end = offset + length;
-        int pos = offset;
+        if (length < 1)
+            yield break;
 
-        // PreLogin consists of option tokens followed by a terminator (0xFF),
+        int end = offset + length;
+        byte firstByte = payload[offset];
+
+        // Detect TLS records wrapped in PreLogin packets.
+        // After the initial PreLogin option exchange, the client and server perform a
+        // TLS handshake using PreLogin (0x12) as the transport. TLS records start with:
+        //   0x14 = ChangeCipherSpec, 0x15 = Alert, 0x16 = Handshake, 0x17 = ApplicationData
+        if (firstByte >= 0x14 && firstByte <= 0x17)
+        {
+            foreach (string line in ParseTlsRecords(payload, offset, length))
+                yield return line;
+            yield break;
+        }
+
+        // Standard PreLogin option negotiation:
+        // Consists of option entries followed by a terminator (0xFF),
         // then the option data. Each option entry: 1 byte type, 2 bytes offset, 2 bytes length.
+        int pos = offset;
         var options = new List<(byte Type, ushort DataOffset, ushort DataLength)>();
         while (pos < end)
         {
@@ -491,13 +683,30 @@ public static class TdsTokenParser
                 pos++;
                 break;
             }
+
+            // Valid PreLogin option types are 0x00–0x07; anything else means we're
+            // reading into the data region or the payload isn't a standard PreLogin.
+            if (optionType > 0x07)
+            {
+                yield return $"  PreLogin: unexpected option byte 0x{optionType:X2} at position {pos - offset}, stopping parse";
+                yield break;
+            }
+
             if (pos + 5 > end)
             {
-                yield return $"  PreLogin option 0x{optionType:X2} [truncated]";
+                yield return $"  PreLogin: option 0x{optionType:X2} [truncated]";
                 yield break;
             }
             ushort dataOffset = (ushort)((payload[pos + 1] << 8) | payload[pos + 2]);
             ushort dataLength = (ushort)((payload[pos + 3] << 8) | payload[pos + 4]);
+
+            // Sanity-check: offsets must be within the payload
+            if (dataOffset > length || dataOffset + dataLength > length)
+            {
+                yield return $"  PreLogin: {GetPreLoginOptionName(optionType)} (0x{optionType:X2}) | Offset: {dataOffset} | Length: {dataLength} [out of bounds]";
+                yield break;
+            }
+
             options.Add((optionType, dataOffset, dataLength));
             pos += 5;
         }
@@ -516,13 +725,80 @@ public static class TdsTokenParser
                         $" — {payload[absOff]}.{payload[absOff + 1]}.{(ushort)((payload[absOff + 2] << 8) | payload[absOff + 3])} (Build {(ushort)((payload[absOff + 4] << 8) | payload[absOff + 5])})",
                     0x01 when dataLen >= 1 => // ENCRYPTION
                         $" — {GetEncryptionName(payload[absOff])}",
-                    0x03 when dataLen >= 1 => // MARS
+                    0x02 => // INSTOPT
+                        $" — \"{System.Text.Encoding.ASCII.GetString(payload, absOff, Math.Max(0, dataLen - 1)).TrimEnd('\0')}\"",
+                    0x03 when dataLen >= 4 => // THREADID
+                        $" — 0x{((uint)(payload[absOff] << 24 | payload[absOff + 1] << 16 | payload[absOff + 2] << 8 | payload[absOff + 3])):X8}",
+                    0x04 when dataLen >= 1 => // MARS
                         $" — {(payload[absOff] == 0 ? "Off" : "On")}",
+                    0x05 when dataLen >= 36 => // TRACEID (16-byte connId + 16-byte activityId + 4-byte seq)
+                        $" — {new Guid(payload.AsSpan(absOff, 16))}",
+                    0x06 when dataLen >= 1 => // FEDAUTHREQUIRED
+                        $" — {(payload[absOff] == 0 ? "Not required" : "Required")}",
                     _ => $" — {dataLen} byte(s)"
                 };
             }
 
             yield return $"  PreLogin: {optName} (0x{optType:X2}) | Offset: {dataOff} | Length: {dataLen}{detail}";
+        }
+    }
+
+    private static IEnumerable<string> ParseTlsRecords(byte[] payload, int offset, int length)
+    {
+        int end = offset + length;
+        int pos = offset;
+
+        while (pos + 5 <= end)
+        {
+            byte contentType = payload[pos];
+            ushort tlsVersion = (ushort)((payload[pos + 1] << 8) | payload[pos + 2]);
+            ushort recordLen = (ushort)((payload[pos + 3] << 8) | payload[pos + 4]);
+
+            string typeName = contentType switch
+            {
+                0x14 => "ChangeCipherSpec",
+                0x15 => "Alert",
+                0x16 => "Handshake",
+                0x17 => "ApplicationData",
+                _ => $"Unknown(0x{contentType:X2})"
+            };
+
+            string versionName = tlsVersion switch
+            {
+                0x0300 => "SSL 3.0",
+                0x0301 => "TLS 1.0",
+                0x0302 => "TLS 1.1",
+                0x0303 => "TLS 1.2",
+                0x0304 => "TLS 1.3",
+                _ => $"0x{tlsVersion:X4}"
+            };
+
+            // If this is a Handshake record, try to identify the handshake message type
+            string handshakeDetail = "";
+            if (contentType == 0x16 && pos + 5 < end)
+            {
+                byte hsType = payload[pos + 5];
+                handshakeDetail = hsType switch
+                {
+                    0x01 => " (ClientHello)",
+                    0x02 => " (ServerHello)",
+                    0x0B => " (Certificate)",
+                    0x0C => " (ServerKeyExchange)",
+                    0x0D => " (CertificateRequest)",
+                    0x0E => " (ServerHelloDone)",
+                    0x10 => " (ClientKeyExchange)",
+                    0x0F => " (CertificateVerify)",
+                    0x14 => " (Finished)",
+                    _ => $" (type 0x{hsType:X2})"
+                };
+            }
+
+            yield return $"  TLS: {typeName}{handshakeDetail} | {versionName} | {recordLen} bytes";
+
+            int advance = 5 + recordLen;
+            if (pos + advance > end)
+                break;
+            pos += advance;
         }
     }
 
@@ -549,6 +825,24 @@ public static class TdsTokenParser
             0x03 => "ENCRYPT_REQ",
             0x04 => "ENCRYPT_CLIENT_CERT",
             _ => $"0x{value:X2}"
+        };
+
+    private static string GetFeatureIdName(byte featureId) =>
+        featureId switch
+        {
+            0x01 => "SESSIONRECOVERY",
+            0x02 => "FEDAUTH",
+            0x04 => "COLUMNENCRYPTION",
+            0x05 => "GLOBALTRANSACTIONS",
+            0x08 => "AZURESQLSUPPORT",
+            0x09 => "DATACLASSIFICATION",
+            0x0A => "UTF8SUPPORT",
+            0x0B => "SQLDNSCACHING",
+            0x0D => "JSONSUPPORT",
+            0x0E => "VECTORSUPPORT",
+            0x0F => "ENHANCEDROUTINGSUPPORT",
+            0x10 => "USERAGENT",
+            _ => "UNKNOWN"
         };
 
     private static string GetEnvChangeDescription(byte changeType) =>
