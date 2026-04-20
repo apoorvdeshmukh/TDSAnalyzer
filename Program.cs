@@ -1,11 +1,17 @@
 using TDSAnalyzer.Proxy;
 
+Console.OutputEncoding = System.Text.Encoding.UTF8;
+
 // ─── Parse command-line arguments ────────────────────────────────────────────
 int listenPort = 11433;
 string serverHost = "localhost";
 int serverPort = 1433;
 bool verbose = false;
+bool hexDump = false;
 string? dumpFile = null;
+string? logFile = null;
+bool passthrough = false;
+string? readFile = null;
 
 for (int i = 0; i < args.Length; i++)
 {
@@ -32,8 +38,20 @@ for (int i = 0; i < args.Length; i++)
         case "-v":
             verbose = true;
             break;
+        case "--hex":
+            hexDump = true;
+            break;
         case "--dump" when i + 1 < args.Length:
             dumpFile = args[++i];
+            break;
+        case "--log" when i + 1 < args.Length:
+            logFile = args[++i];
+            break;
+        case "--passthrough":
+            passthrough = true;
+            break;
+        case "--read" when i + 1 < args.Length:
+            readFile = args[++i];
             break;
         case "--help":
         case "-h":
@@ -55,6 +73,13 @@ Console.CancelKeyPress += (_, e) =>
     cts.Cancel();
 };
 
+// ─── Read dump file mode ──────────────────────────────────────────────────
+if (readFile is not null)
+{
+    await DumpReader.ReadDumpAsync(readFile, verbose, hexDump);
+    return 0;
+}
+
 // ─── Run the proxy ────────────────────────────────────────────────────────────
 var proxy = new TdsProxy(
     new ProxyOptions
@@ -63,7 +88,10 @@ var proxy = new TdsProxy(
         ServerHost = serverHost,
         ServerPort = serverPort,
         Verbose = verbose,
-        DumpFile = dumpFile
+        HexDump = hexDump,
+        DumpFile = dumpFile,
+        LogFile = logFile,
+        Passthrough = passthrough
     },
     cts.Token);
 
@@ -82,13 +110,21 @@ static void PrintUsage()
           --listen-port <port>   Port to listen on (default: 11433)
           --server <host>        Target SQL Server hostname or IP (default: localhost)
           --server-port <port>   Target SQL Server port (default: 1433)
-          --verbose, -v          Show hex dump of each packet payload
-          --dump <filepath>      Write raw captured packets to a binary file
+          --verbose, -v          Show detailed TDS token information
+          --hex                  Show hex dump of each packet payload
+          --dump <filepath>      Write per-connection dump files (e.g. capture_001.tdscap)
+          --log <filepath>       Write per-connection human-readable logs (e.g. capture_001.txt)
+          --passthrough          Pure proxy mode: forward bytes as-is, parse on the side
+          --read <filepath>      Read and display a .tdscap dump file offline
           --help, -h             Show this help message
 
         Prerequisites:
           - SQL Server on-premises with Force Encryption = No
           - Client connecting with Encrypt=false
+
+        Modes:
+          Default (inspect)      Reads complete TDS packets before forwarding
+          --passthrough          Forwards raw bytes immediately, parses best-effort
 
         Examples:
           TDSAnalyzer --server sqlserver.local
