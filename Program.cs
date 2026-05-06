@@ -10,7 +10,6 @@ bool verbose = false;
 bool hexDump = false;
 string? dumpFile = null;
 string? logFile = null;
-bool passthrough = false;
 string? readFile = null;
 
 for (int i = 0; i < args.Length; i++)
@@ -46,9 +45,6 @@ for (int i = 0; i < args.Length; i++)
             break;
         case "--log" when i + 1 < args.Length:
             logFile = args[++i];
-            break;
-        case "--passthrough":
-            passthrough = true;
             break;
         case "--read" when i + 1 < args.Length:
             readFile = args[++i];
@@ -90,8 +86,7 @@ var proxy = new TdsProxy(
         Verbose = verbose,
         HexDump = hexDump,
         DumpFile = dumpFile,
-        LogFile = logFile,
-        Passthrough = passthrough
+        LogFile = logFile
     },
     cts.Token);
 
@@ -114,17 +109,12 @@ static void PrintUsage()
           --hex                  Show hex dump of each packet payload
           --dump <filepath>      Write per-connection dump files (e.g. capture_001.tdscap)
           --log <filepath>       Write per-connection human-readable logs (e.g. capture_001.txt)
-          --passthrough          Pure proxy mode: forward bytes as-is, parse on the side
           --read <filepath>      Read and display a .tdscap dump file offline
           --help, -h             Show this help message
 
         Prerequisites:
           - SQL Server on-premises with Force Encryption = No
           - Client connecting with Encrypt=false
-
-        Modes:
-          Default (inspect)      Reads complete TDS packets before forwarding
-          --passthrough          Forwards raw bytes immediately, parses best-effort
 
         Examples:
           TDSAnalyzer --server sqlserver.local

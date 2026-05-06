@@ -3,11 +3,11 @@
 A **TDS (Tabular Data Stream) packet inspection utility** that acts as a TCP proxy between a TDS client and an on-premises SQL Server instance. It captures unencrypted TDS packets and displays them in human-readable form in real time — ideal for **TDS driver developers** who need to debug protocol-level behaviour.
 
 ```
-┌────────┐   Plaintext TDS   ┌──────────────┐  Plaintext TDS  ┌─────────────┐
-│ Client  │ ─────────────────► │ TDSAnalyzer  │ ──────────────► │ SQL Server  │
-│ Encrypt │ ◄───────────────── │   (Proxy)    │ ◄────────────── │ On-Prem     │
-│ = false │                    │              │                 │ Force Enc   │
-└────────┘                    │ 👁 FULL VIEW  │                 │ = No        │
+┌────────┐   Plaintext TDS    ┌──────────────┐  Plaintext TDS  ┌─────────────┐
+│ Client │ ─────────────────► │ TDSAnalyzer  │ ──────────────► │ SQL Server  │
+│ Encrypt│ ◄───────────────── │   (Proxy)    │ ◄────────────── │ On-Prem     │
+│ = false│                    │              │                 │ Force Enc   │
+└────────┘                    │👁 FULL VIEW  │                 │ = No        │
                               └──────────────┘                 └─────────────┘
 ```
 
@@ -58,9 +58,13 @@ Options:
   --listen-port <port>   Port to listen on (default: 11433)
   --server <host>        Target SQL Server hostname or IP (default: localhost)
   --server-port <port>   Target SQL Server port (default: 1433)
-  --verbose, -v          Show hex dump of each packet payload
-  --dump <filepath>      Write raw captured packets to a binary file
-  --help, -h             Show help message
+  --verbose, -v          Show detailed TDS token information
+  --hex                  Show hex dump of each packet payload
+  --dump <filepath>      Write per-connection binary dumps (e.g. capture_001.tdscap)
+  --log <filepath>       Write per-connection human-readable logs (e.g. capture_001.txt)
+  --passthrough          Pure proxy mode: forward bytes as-is, parse on the side
+  --read <filepath>      Read and display a .tdscap dump file offline
+  --help, -h             Show this help message
 ```
 
 ### Examples
@@ -72,11 +76,14 @@ dotnet run -- --server sqlserver.local
 # Custom listen port
 dotnet run -- --listen-port 14330 --server 192.168.1.10 --server-port 1433
 
-# Verbose mode (includes hex dump)
+# Verbose mode (detailed token parsing)
 dotnet run -- --server sqlserver.local --verbose
 
-# Capture raw packets to file for offline review
-dotnet run -- --server sqlserver.local --dump capture.tdscap
+# Capture binary dumps + human-readable logs per connection
+dotnet run -- --server sqlserver.local --dump capture --log capture
+
+# Read a previously captured dump file offline
+dotnet run -- --read capture_001.tdscap --verbose
 ```
 
 Then point your client at `localhost:11433` (or whatever `--listen-port` you chose) instead of the real SQL Server address:
@@ -101,14 +108,16 @@ Server=localhost,11433;Database=MyDb;User Id=sa;Password=Secret;Encrypt=false;
 [14:32:00.067] SERVER → CLIENT | Type: Tabular Result (0x04) | Status: EOM | Length: 64 | SPID: 52 | PacketID: 1
   Token: ENVCHANGE (0xE3) | ChangeType: 0x01 | Length: 12
   Token: LOGINACK (0xAD) — login acknowledged | Length: 31
-  Token: DONE (0xFD) | Status: 0x0000 | RowCount: 0
-[14:32:01.123] CLIENT → SERVER | Type: SQL Batch (0x01) | Status: EOM | Length: 72 | SPID: 0 | PacketID: 1
-  SQL: SELECT @@VERSION
-[14:32:01.456] SERVER → CLIENT | Type: Tabular Result (0x04) | Status: EOM | Length: 512 | SPID: 52 | PacketID: 1
-  Token: COLMETADATA (0x81) — column definitions
-[14:32:01.457] SERVER → CLIENT | Type: Tabular Result (0x04) | Status: EOM | Length: 128 | SPID: 52 | PacketID: 2
-  Token: ROW (0xD1) — data row
-  Token: DONE (0xFD) | Status: 0x0010 | RowCount: 1
+  Token: DONE (0xFD) | Status: 0x0000 | CurCmd: 0x0000 | RowCount: 0
+[14:32:01.123] CLIENT → SERVER | Type: RPC Request (0x03) | Status: EOM | Length: 256
+  RPC: sp_prepexec | Handle: @handle (output)
+  SQL: INSERT INTO VectorTable (VectorData) VALUES (@VectorData)
+    @handle int OUTPUT = NULL
+    @VectorData vector(6) = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
+[14:32:01.456] SERVER → CLIENT | Type: Tabular Result (0x04) | Status: EOM | Length: 512 | SPID: 52
+  Token: DONEINPROC (0xFF) | Status: 0x0031 | CurCmd: 0x00C3 | RowCount: 1
+  Token: RETURNSTATUS (0x79) | Value: 0
+  Token: DONEPROC (0xFE) | Status: 0x0000 | CurCmd: 0x0000 | RowCount: 0
 [14:32:02.000] Connection closed: 127.0.0.1:52341
 ```
 
@@ -118,14 +127,17 @@ Server=localhost,11433;Database=MyDb;User Id=sa;Password=Secret;Encrypt=false;
 
 ```
 TDSAnalyzer/
-├── Program.cs              # Entry point, CLI argument parsing, graceful shutdown
-├── TDSAnalyzer.csproj      # .NET 8 project file
+├── Program.cs                  # Entry point, CLI argument parsing, graceful shutdown
+├── TDSAnalyzer.csproj          # .NET 8 project file
 ├── Proxy/
-│   └── TcpProxy.cs         # TCP proxy: accepts connections, forwards bidirectionally
+│   ├── TcpProxy.cs             # TCP proxy: accepts connections, forwards bidirectionally
+│   └── DumpReader.cs           # Offline .tdscap file reader
 └── Tds/
-    ├── TdsPacketHeader.cs  # 8-byte TDS packet header parsing
-    ├── TdsPacketType.cs    # Packet type constants and names
-    └── TdsTokenParser.cs   # Token stream parsing (COLMETADATA, ROW, DONE, ERROR, ...)
+    ├── TdsPacketHeader.cs      # 8-byte TDS packet header parsing
+    ├── TdsPacketType.cs        # Packet type enum and display names
+    ├── TdsMessageAssembler.cs  # Multi-packet message reassembly
+    ├── TdsTokenParser.cs       # Token stream + RPC + Login7 + PreLogin parsing
+    └── TdsColumnParser.cs      # COLMETADATA / ROW / NBCROW decoding, table display
 ```
 
 ---

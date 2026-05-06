@@ -25,7 +25,6 @@ public sealed class ProxyOptions
     public bool HexDump { get; init; }
     public string? DumpFile { get; init; }
     public string? LogFile { get; init; }
-    public bool Passthrough { get; init; }
 }
 
 /// <summary>
@@ -81,7 +80,6 @@ public sealed class TdsProxy
         _listener.Start();
         Console.WriteLine($"[INFO] TDSAnalyzer listening on port {_options.ListenPort}");
         Console.WriteLine($"[INFO] Forwarding to {_options.ServerHost}:{_options.ServerPort}");
-        Console.WriteLine($"[INFO] Mode: {(_options.Passthrough ? "passthrough (raw forwarding with best-effort parsing)" : "inspect (TDS-aware forwarding)")}");
         Console.WriteLine($"[INFO] Press Ctrl+C to stop.");
         Console.WriteLine();
 
@@ -117,7 +115,7 @@ public sealed class TdsProxy
         string clientEndpoint = clientTcp.Client.RemoteEndPoint?.ToString() ?? "unknown";
 
         // Create per-connection log file if --log was specified
-        string? logPath = _options.LogFile is not null ? GetPerConnectionPath(_options.LogFile, connId) : null;
+        string? logPath = _options.LogFile is not null ? GetPerConnectionPath(_options.LogFile, connId, ".txt") : null;
         using var log = new ConnectionLogger(logPath);
 
         log.WriteLine($"[{Timestamp()}] [{connTag}] New connection from {clientEndpoint}");
@@ -130,7 +128,7 @@ public sealed class TdsProxy
             // Create per-connection dump file if --dump was specified
             if (_options.DumpFile is not null)
             {
-                string dumpPath = GetPerConnectionPath(_options.DumpFile, connId);
+                string dumpPath = GetPerConnectionPath(_options.DumpFile, connId, ".tdscap");
                 dumpStream = new FileStream(dumpPath, FileMode.Create, FileAccess.Write, FileShare.Read);
                 dumpLock = new SemaphoreSlim(1, 1);
                 log.WriteLine($"[{Timestamp()}] [{connTag}] Dumping to: {dumpPath}");
@@ -145,17 +143,8 @@ public sealed class TdsProxy
             using NetworkStream serverStream = serverTcp.GetStream();
 
             // Run both forwarding directions concurrently
-            Task clientToServer, serverToClient;
-            if (_options.Passthrough)
-            {
-                clientToServer = ForwardPassthroughAsync(clientStream, serverStream, PacketDirection.ClientToServer, connTag, dumpStream, dumpLock, log);
-                serverToClient = ForwardPassthroughAsync(serverStream, clientStream, PacketDirection.ServerToClient, connTag, dumpStream, dumpLock, log);
-            }
-            else
-            {
-                clientToServer = ForwardAsync(clientStream, serverStream, PacketDirection.ClientToServer, connTag, dumpStream, dumpLock, log);
-                serverToClient = ForwardAsync(serverStream, clientStream, PacketDirection.ServerToClient, connTag, dumpStream, dumpLock, log);
-            }
+            Task clientToServer = ForwardPassthroughAsync(clientStream, serverStream, PacketDirection.ClientToServer, connTag, dumpStream, dumpLock, log);
+            Task serverToClient = ForwardPassthroughAsync(serverStream, clientStream, PacketDirection.ServerToClient, connTag, dumpStream, dumpLock, log);
 
             await Task.WhenAny(clientToServer, serverToClient);
         }
@@ -173,84 +162,14 @@ public sealed class TdsProxy
         }
     }
 
-    private static string GetPerConnectionPath(string basePath, int connId)
+    private static string GetPerConnectionPath(string basePath, int connId, string defaultExtension)
     {
         string dir = Path.GetDirectoryName(basePath) ?? ".";
         string name = Path.GetFileNameWithoutExtension(basePath);
         string ext = Path.GetExtension(basePath);
+        if (string.IsNullOrEmpty(ext))
+            ext = defaultExtension;
         return Path.Combine(dir, $"{name}_{connId:D3}{ext}");
-    }
-
-    private async Task ForwardAsync(NetworkStream source, NetworkStream destination, PacketDirection direction, string connTag, FileStream? dumpStream, SemaphoreSlim? dumpLock, ConnectionLogger log)
-    {
-        // Buffer large enough for a maximum-size TDS packet (65535 bytes)
-        byte[] buffer = new byte[65535];
-        var assembler = new TdsMessageAssembler();
-        try
-        {
-            while (!_cancellationToken.IsCancellationRequested)
-            {
-                // Read at least the 8-byte TDS header first
-                int headerRead = await ReadExactAsync(source, buffer, 0, TdsPacketHeader.HeaderSize, _cancellationToken);
-                if (headerRead == 0)
-                    break; // Connection closed
-
-                TdsPacketHeader? header = TdsPacketHeader.TryParse(buffer.AsSpan(0, headerRead));
-                if (header is null)
-                    break;
-
-                int totalLength = header.Length;
-                int payloadLength = totalLength - TdsPacketHeader.HeaderSize;
-
-                // Read the remainder of the packet (payload)
-                if (payloadLength > 0)
-                {
-                    if (payloadLength > buffer.Length - TdsPacketHeader.HeaderSize)
-                    {
-                        // Resize buffer if needed and copy the already-read header bytes
-                        byte[] newBuffer = new byte[totalLength];
-                        Array.Copy(buffer, 0, newBuffer, 0, TdsPacketHeader.HeaderSize);
-                        buffer = newBuffer;
-                    }
-                    int read = await ReadExactAsync(source, buffer, TdsPacketHeader.HeaderSize, payloadLength, _cancellationToken);
-                    if (read < payloadLength)
-                        break; // Truncated packet / connection closed
-                }
-
-                string dirLabel = direction == PacketDirection.ClientToServer ? "CLIENT --> SERVER" : "SERVER --> CLIENT";
-                log.WriteLine($"[{Timestamp()}] [{connTag}] {dirLabel} | {header}");
-
-                // Deep-inspect payload via message assembler (handles multi-packet messages)
-                if (payloadLength > 0)
-                {
-                    foreach (string line in assembler.ProcessPacket(header, buffer, TdsPacketHeader.HeaderSize, payloadLength))
-                        log.WriteLine($"  [{connTag}] {line}");
-                }
-
-                // Hex dump (only with --hex)
-                if (_options.HexDump && payloadLength > 0)
-                {
-                    log.WriteLine($"  [{connTag}] Hex dump:");
-                    WriteHexDump(buffer, TdsPacketHeader.HeaderSize, payloadLength, log);
-                }
-
-                // Dump raw packet to file if requested
-                if (dumpStream is not null && dumpLock is not null)
-                {
-                    await dumpLock.WaitAsync(_cancellationToken);
-                    try { await WriteDumpEntryAsync(dumpStream, direction, buffer.AsMemory(0, totalLength)); }
-                    finally { dumpLock.Release(); }
-                }
-
-                // Forward to the other side
-                await destination.WriteAsync(buffer.AsMemory(0, totalLength), _cancellationToken);
-                await destination.FlushAsync(_cancellationToken);
-            }
-        }
-        catch (Exception ex) when (ex is IOException || ex is SocketException || ex is OperationCanceledException)
-        {
-            // Normal on connection close or cancellation
-        }
     }
 
     /// <summary>
@@ -398,23 +317,6 @@ public sealed class TdsProxy
         await dumpStream.WriteAsync(meta);
         await dumpStream.WriteAsync(packet);
         await dumpStream.FlushAsync();
-    }
-
-    /// <summary>
-    /// Reads exactly <paramref name="count"/> bytes into <paramref name="buffer"/> starting at <paramref name="offset"/>.
-    /// Returns the number of bytes read (0 on clean close, &lt;count on EOF).
-    /// </summary>
-    private static async Task<int> ReadExactAsync(NetworkStream stream, byte[] buffer, int offset, int count, CancellationToken ct)
-    {
-        int totalRead = 0;
-        while (totalRead < count)
-        {
-            int read = await stream.ReadAsync(buffer.AsMemory(offset + totalRead, count - totalRead), ct);
-            if (read == 0)
-                break;
-            totalRead += read;
-        }
-        return totalRead;
     }
 
     private static string Timestamp() =>

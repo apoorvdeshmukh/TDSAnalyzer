@@ -161,7 +161,7 @@ public static class TdsTokenParser
 
             switch (token)
             {
-                // ── DONE / DONEPROC / DONEINPROC (fixed 8 bytes) ────────────
+                // ── DONE / DONEPROC / DONEINPROC (fixed 12 bytes in TDS 7.2+) ─
                 case TdsTokenType.Done:
                 case TdsTokenType.DoneProc:
                 case TdsTokenType.DoneInProc:
@@ -174,12 +174,20 @@ public static class TdsTokenParser
                         pendingRows.Clear();
                     }
 
-                    if (pos + 8 <= end)
+                    if (pos + 12 <= end)
                     {
                         ushort status = (ushort)(payload[pos] | (payload[pos + 1] << 8));
-                        // CurCmd: the current SQL command type being completed
                         ushort curCmd = (ushort)(payload[pos + 2] | (payload[pos + 3] << 8));
-                        // DoneRowCount is 8 bytes in TDS 7.2+; read lower 4 for display
+                        // DoneRowCount is 8 bytes in TDS 7.2+
+                        long rowCount = BitConverter.ToInt64(payload, pos + 4);
+                        yield return $"  Token: {tokenName} (0x{token:X2}) | Status: 0x{status:X4} | CurCmd: 0x{curCmd:X4} | RowCount: {rowCount}";
+                        pos += 12;
+                    }
+                    else if (pos + 8 <= end)
+                    {
+                        // Fallback for older TDS versions with 4-byte rowcount
+                        ushort status = (ushort)(payload[pos] | (payload[pos + 1] << 8));
+                        ushort curCmd = (ushort)(payload[pos + 2] | (payload[pos + 3] << 8));
                         long rowCount = (uint)(payload[pos + 4] | (payload[pos + 5] << 8)
                             | (payload[pos + 6] << 16) | (payload[pos + 7] << 24));
                         yield return $"  Token: {tokenName} (0x{token:X2}) | Status: 0x{status:X4} | CurCmd: 0x{curCmd:X4} | RowCount: {rowCount}";
@@ -412,10 +420,10 @@ public static class TdsTokenParser
                         currentColumns = columns;
 
                         var colDescs = columns.Select(c =>
-                            c.Precision > 0 ? $"{c.Name} ({c.TypeName}({c.Precision},{c.Scale}))"
-                            : c.MaxLength > 0 && c.MaxLength != 0xFFFF ? $"{c.Name} ({c.TypeName}({c.MaxLength}))"
-                            : c.MaxLength == 0xFFFF || c.MaxLength == -1 ? $"{c.Name} ({c.TypeName}(max))"
-                            : $"{c.Name} ({c.TypeName})");
+                            c.Precision > 0 ? $"{c.Name} (0x{c.TypeByte:X2} {c.TypeName}({c.Precision},{c.Scale}))"
+                            : c.MaxLength > 0 && c.MaxLength != 0xFFFF ? $"{c.Name} (0x{c.TypeByte:X2} {c.TypeName}({c.MaxLength}))"
+                            : (c.MaxLength == 0xFFFF || c.MaxLength == -1) && c.TypeByte != 0xF4 ? $"{c.Name} (0x{c.TypeByte:X2} {c.TypeName}(max))"
+                            : $"{c.Name} (0x{c.TypeByte:X2} {c.TypeName})");
                         yield return $"  Token: {tokenName} (0x{token:X2}) — {colCount} column(s): {string.Join(", ", colDescs)}";
                     }
                     break;
@@ -869,4 +877,766 @@ public static class TdsTokenParser
             20 => "Routing",
             _ => $"Type {changeType}"
         };
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  RPC Request (0x03) parsing
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// <summary>
+    /// Parses an RPC Request packet payload and returns human-readable descriptions.
+    /// Extracts the procedure name, all parameters with names/types/values, and
+    /// highlights the SQL text for well-known procs (sp_executesql, sp_prepare, etc.).
+    /// </summary>
+    public static IEnumerable<string> ParseRpcRequest(byte[] buffer, int offset, int length)
+    {
+        int pos = offset;
+        int end = offset + length;
+
+        // Skip ALL_HEADERS (same as SQL Batch — 4-byte TotalLength including itself)
+        if (end - pos >= 4)
+        {
+            uint totalHeaderLength = (uint)(buffer[pos] | (buffer[pos + 1] << 8)
+                | (buffer[pos + 2] << 16) | (buffer[pos + 3] << 24));
+            if (totalHeaderLength >= 4 && totalHeaderLength <= (uint)length)
+                pos += (int)totalHeaderLength;
+        }
+
+        // Parse RPCs in the batch
+        int rpcIndex = 0;
+        while (pos + 2 <= end)
+        {
+            // ── NameLenProcID ───────────────────────────────────────────
+            ushort nameOrFlag = ReadUInt16(buffer, ref pos, end);
+            string procName;
+            ushort procId = 0;
+
+            if (nameOrFlag == 0xFFFF)
+            {
+                if (pos + 2 > end) { yield return "  RPC: [truncated]"; yield break; }
+                procId = ReadUInt16(buffer, ref pos, end);
+                procName = GetWellKnownRpcName(procId);
+            }
+            else
+            {
+                int byteLen = nameOrFlag * 2;
+                if (pos + byteLen > end) { yield return "  RPC: [truncated]"; yield break; }
+                procName = Encoding.Unicode.GetString(buffer, pos, byteLen);
+                pos += byteLen;
+            }
+
+            // ── OptionFlags (2 bytes) ───────────────────────────────────
+            if (pos + 2 > end) { yield return $"  RPC: {procName}"; yield break; }
+            ushort optionFlags = ReadUInt16(buffer, ref pos, end);
+
+            // ── Read ALL parameters ─────────────────────────────────────
+            var allParams = new List<RpcParam>();
+            while (pos < end)
+            {
+                var p = TryReadRpcParam(buffer, ref pos, end);
+                if (p is null) break;
+                allParams.Add(p);
+            }
+
+            // ── Build header line with SQL text / handle for known procs ──
+            string? sqlText = null;
+            int? handleValue = null;
+            switch (procId)
+            {
+                case 10: // sp_executesql: param0=@stmt
+                    sqlText = allParams.Count > 0 ? allParams[0].StringValue : null;
+                    break;
+                case 11: // sp_prepare: param0=@handle, param1=@params, param2=@stmt
+                case 13: // sp_prepexec: same layout
+                    handleValue = allParams.Count > 0 ? allParams[0].IntValue : null;
+                    sqlText = allParams.Count > 2 ? allParams[2].StringValue : null;
+                    break;
+                case 12: // sp_execute: param0=@handle
+                case 15: // sp_unprepare: param0=@handle
+                    handleValue = allParams.Count > 0 ? allParams[0].IntValue : null;
+                    break;
+            }
+
+            var header = new StringBuilder($"  RPC: {procName}");
+            if (handleValue.HasValue)
+                header.Append($" | Handle: {handleValue.Value}");
+            yield return header.ToString();
+            if (sqlText is not null)
+                yield return $"  SQL: {sqlText}";
+
+            // ── Emit all parameters ─────────────────────────────────────
+            foreach (var p in allParams)
+            {
+                string flags = "";
+                if (p.IsOutput) flags += " OUTPUT";
+                if (p.IsDefault) flags += " DEFAULT";
+                string name = p.Name.Length > 0
+                    ? (p.Name.StartsWith('@') ? p.Name : $"@{p.Name}")
+                    : "(unnamed)";
+                yield return $"    {name} {p.TypeName}{flags} = {p.DisplayValue}";
+            }
+
+            rpcIndex++;
+            // Cannot reliably find next RPC boundary once params are exhausted, so stop
+            break;
+        }
+
+        if (rpcIndex == 0)
+            yield return $"  RPC Request payload: {length} bytes [could not parse]";
+    }
+
+    /// <summary>
+    /// Reads a single RPC parameter: name, status flags, TYPE_INFO, and value.
+    /// Returns null when the buffer is exhausted or a type is unrecognized.
+    /// </summary>
+    private static RpcParam? TryReadRpcParam(byte[] buffer, ref int pos, int end)
+    {
+        if (pos >= end) return null;
+
+        // ── Parameter name (B_VARCHAR: 1-byte char count + UTF-16LE) ──
+        byte nameLen = buffer[pos]; pos++;
+        if (pos + nameLen * 2 > end) return null;
+        string name = nameLen > 0
+            ? Encoding.Unicode.GetString(buffer, pos, nameLen * 2)
+            : "";
+        pos += nameLen * 2;
+
+        // ── StatusFlags (1 byte) ────────────────────────────────────
+        if (pos >= end) return null;
+        byte statusFlags = buffer[pos]; pos++;
+        bool isOutput = (statusFlags & 0x01) != 0;
+        bool isDefault = (statusFlags & 0x02) != 0;
+
+        // ── TYPE_INFO + value ───────────────────────────────────────
+        if (pos >= end) return null;
+        byte typeId = buffer[pos]; pos++;
+
+        switch (typeId)
+        {
+            // ── INTNTYPE (0x26) ──
+            case 0x26:
+            {
+                if (pos >= end) return null;
+                byte maxLength = buffer[pos]; pos++;
+                string typeName = maxLength switch { 8 => "bigint", 4 => "int", 2 => "smallint", 1 => "tinyint", _ => $"int({maxLength})" };
+                if (pos >= end) return null;
+                byte actualLen = buffer[pos]; pos++;
+                if (actualLen == 0)
+                    return new RpcParam(name, typeName, "NULL", null, null, isOutput, isDefault);
+                if (pos + actualLen > end) return null;
+                string display; int? intVal = null;
+                if (actualLen == 8)
+                {
+                    long v = BitConverter.ToInt64(buffer, pos);
+                    display = v.ToString(); intVal = (int)v;
+                }
+                else if (actualLen == 4)
+                {
+                    int v = BitConverter.ToInt32(buffer, pos);
+                    display = v.ToString(); intVal = v;
+                }
+                else if (actualLen == 2)
+                {
+                    short v = BitConverter.ToInt16(buffer, pos);
+                    display = v.ToString(); intVal = v;
+                }
+                else { display = buffer[pos].ToString(); intVal = buffer[pos]; }
+                pos += actualLen;
+                return new RpcParam(name, typeName, display, null, intVal, isOutput, isDefault);
+            }
+
+            // ── BITNTYPE (0x68) ──
+            case 0x68:
+            {
+                if (pos >= end) return null;
+                pos++; // maxLen
+                if (pos >= end) return null;
+                byte actualLen = buffer[pos]; pos++;
+                if (actualLen == 0) return new RpcParam(name, "bit", "NULL", null, null, isOutput, isDefault);
+                if (pos + actualLen > end) return null;
+                string display = buffer[pos] == 0 ? "0" : "1";
+                pos += actualLen;
+                return new RpcParam(name, "bit", display, null, null, isOutput, isDefault);
+            }
+
+            // ── FLTNTYPE (0x6D) ──
+            case 0x6D:
+            {
+                if (pos >= end) return null;
+                byte maxLen = buffer[pos]; pos++;
+                string typeName = maxLen == 4 ? "real" : "float";
+                if (pos >= end) return null;
+                byte actualLen = buffer[pos]; pos++;
+                if (actualLen == 0) return new RpcParam(name, typeName, "NULL", null, null, isOutput, isDefault);
+                if (pos + actualLen > end) return null;
+                string display = actualLen == 4
+                    ? BitConverter.ToSingle(buffer, pos).ToString("G")
+                    : BitConverter.ToDouble(buffer, pos).ToString("G");
+                pos += actualLen;
+                return new RpcParam(name, typeName, display, null, null, isOutput, isDefault);
+            }
+
+            // ── MONEYNTYPE (0x6E) ──
+            case 0x6E:
+            {
+                if (pos >= end) return null;
+                byte maxLen = buffer[pos]; pos++;
+                string typeName = maxLen == 4 ? "smallmoney" : "money";
+                if (pos >= end) return null;
+                byte actualLen = buffer[pos]; pos++;
+                if (actualLen == 0) return new RpcParam(name, typeName, "NULL", null, null, isOutput, isDefault);
+                if (pos + actualLen > end) return null;
+                pos += actualLen;
+                return new RpcParam(name, typeName, $"({actualLen} bytes)", null, null, isOutput, isDefault);
+            }
+
+            // ── DATETIMNTYPE (0x6F) ──
+            case 0x6F:
+            {
+                if (pos >= end) return null;
+                byte maxLen = buffer[pos]; pos++;
+                string typeName = maxLen == 4 ? "smalldatetime" : "datetime";
+                if (pos >= end) return null;
+                byte actualLen = buffer[pos]; pos++;
+                if (actualLen == 0) return new RpcParam(name, typeName, "NULL", null, null, isOutput, isDefault);
+                if (pos + actualLen > end) return null;
+                pos += actualLen;
+                return new RpcParam(name, typeName, $"({actualLen} bytes)", null, null, isOutput, isDefault);
+            }
+
+            // ── GUIDTYPE (0x24) ──
+            case 0x24:
+            {
+                if (pos >= end) return null;
+                pos++; // maxLen (always 16)
+                if (pos >= end) return null;
+                byte actualLen = buffer[pos]; pos++;
+                if (actualLen == 0) return new RpcParam(name, "uniqueidentifier", "NULL", null, null, isOutput, isDefault);
+                if (pos + actualLen > end) return null;
+                string display = actualLen == 16
+                    ? new Guid(buffer.AsSpan(pos, 16)).ToString()
+                    : FormatHex(buffer, pos, actualLen, 32);
+                pos += actualLen;
+                return new RpcParam(name, "uniqueidentifier", display, null, null, isOutput, isDefault);
+            }
+
+            // ── DECIMALNTYPE (0x6A) / NUMERICNTYPE (0x6C) ──
+            case 0x6A: case 0x6C:
+            {
+                if (pos + 3 > end) return null;
+                byte maxLen = buffer[pos]; pos++;
+                byte precision = buffer[pos]; pos++;
+                byte scale = buffer[pos]; pos++;
+                string typeName = typeId == 0x6A ? $"decimal({precision},{scale})" : $"numeric({precision},{scale})";
+                if (pos >= end) return null;
+                byte actualLen = buffer[pos]; pos++;
+                if (actualLen == 0) return new RpcParam(name, typeName, "NULL", null, null, isOutput, isDefault);
+                if (pos + actualLen > end) return null;
+                string display = DecodeDecimal(buffer, pos, actualLen, scale);
+                pos += actualLen;
+                return new RpcParam(name, typeName, display, null, null, isOutput, isDefault);
+            }
+
+            // ── NVARCHARTYPE (0xE7) ──
+            case 0xE7:
+            {
+                var (typeName, strVal) = ReadNVarCharFull(buffer, ref pos, end);
+                if (typeName is null) return null;
+                string display = strVal is null ? "NULL" : $"'{Truncate(strVal, 200)}'";
+                return new RpcParam(name, typeName, display, strVal, null, isOutput, isDefault);
+            }
+
+            // ── BIGVARCHARTYPE (0xA7) ──
+            case 0xA7:
+            {
+                if (pos + 7 > end) return null;
+                ushort maxLen = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
+                pos += 2 + 5; // maxLen + collation
+                string typeName = maxLen == 0xFFFF ? "varchar(max)" : $"varchar({maxLen})";
+                var (strVal, byteCount) = ReadVarCharValue(buffer, ref pos, end, maxLen);
+                string display = strVal is null ? "NULL" : $"'{Truncate(strVal, 200)}'";
+                return new RpcParam(name, typeName, display, strVal, null, isOutput, isDefault);
+            }
+
+            // ── BIGVARBINARYTYPE (0xAF) ──
+            case 0xAF:
+            {
+                if (pos + 2 > end) return null;
+                ushort maxLen = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
+                pos += 2;
+                string typeName = maxLen == 0xFFFF ? "varbinary(max)" : $"varbinary({maxLen})";
+                var (bytes, byteCount) = ReadVarBinaryValue(buffer, ref pos, end, maxLen);
+                string display = bytes is null
+                    ? "NULL"
+                    : $"{FormatHex(bytes, 0, bytes.Length, 64)} ({bytes.Length} bytes)";
+                return new RpcParam(name, typeName, display, null, null, isOutput, isDefault);
+            }
+
+            // ── XMLTYPE (0xF1) ──
+            case 0xF1:
+            {
+                if (pos >= end) return null;
+                byte hasSchema = buffer[pos]; pos++;
+                if (hasSchema != 0)
+                {
+                    if (!SkipBVarChar(buffer, ref pos, end)) return null;
+                    if (!SkipBVarChar(buffer, ref pos, end)) return null;
+                    if (!SkipUShortVarChar(buffer, ref pos, end)) return null;
+                }
+                var (strVal, _) = ReadPlpAsString(buffer, ref pos, end);
+                string display = strVal is null ? "NULL" : $"'{Truncate(strVal, 200)}'";
+                return new RpcParam(name, "xml", display, strVal, null, isOutput, isDefault);
+            }
+
+            // ── Fixed-length types ──────────────────────────────────
+            case 0x30: // TINYINT
+            {
+                if (pos + 1 > end) return null;
+                string display = buffer[pos].ToString();
+                pos += 1;
+                return new RpcParam(name, "tinyint", display, null, buffer[pos - 1], isOutput, isDefault);
+            }
+            case 0x32: // BIT
+            {
+                if (pos + 1 > end) return null;
+                string display = buffer[pos] == 0 ? "0" : "1";
+                pos += 1;
+                return new RpcParam(name, "bit", display, null, null, isOutput, isDefault);
+            }
+            case 0x34: // SMALLINT
+            {
+                if (pos + 2 > end) return null;
+                short v = BitConverter.ToInt16(buffer, pos);
+                pos += 2;
+                return new RpcParam(name, "smallint", v.ToString(), null, v, isOutput, isDefault);
+            }
+            case 0x38: // INT
+            {
+                if (pos + 4 > end) return null;
+                int v = BitConverter.ToInt32(buffer, pos);
+                pos += 4;
+                return new RpcParam(name, "int", v.ToString(), null, v, isOutput, isDefault);
+            }
+            case 0x3B: // REAL (FLT4)
+            {
+                if (pos + 4 > end) return null;
+                float v = BitConverter.ToSingle(buffer, pos);
+                pos += 4;
+                return new RpcParam(name, "real", v.ToString("G"), null, null, isOutput, isDefault);
+            }
+            case 0x3C: // SMALLMONEY
+            {
+                if (pos + 4 > end) return null;
+                pos += 4;
+                return new RpcParam(name, "smallmoney", "(4 bytes)", null, null, isOutput, isDefault);
+            }
+            case 0x3D: // DATETIME
+            {
+                if (pos + 8 > end) return null;
+                pos += 8;
+                return new RpcParam(name, "datetime", "(8 bytes)", null, null, isOutput, isDefault);
+            }
+            case 0x3E: // FLOAT (FLT8)
+            {
+                if (pos + 8 > end) return null;
+                double v = BitConverter.ToDouble(buffer, pos);
+                pos += 8;
+                return new RpcParam(name, "float", v.ToString("G"), null, null, isOutput, isDefault);
+            }
+            case 0x7A: // MONEY
+            {
+                if (pos + 8 > end) return null;
+                pos += 8;
+                return new RpcParam(name, "money", "(8 bytes)", null, null, isOutput, isDefault);
+            }
+            case 0x7F: // BIGINT
+            {
+                if (pos + 8 > end) return null;
+                long v = BitConverter.ToInt64(buffer, pos);
+                pos += 8;
+                return new RpcParam(name, "bigint", v.ToString(), null, null, isOutput, isDefault);
+            }
+
+            // ── DATE (0x28) ──
+            case 0x28:
+            {
+                if (pos >= end) return null;
+                byte actualLen = buffer[pos]; pos++;
+                if (actualLen == 0) return new RpcParam(name, "date", "NULL", null, null, isOutput, isDefault);
+                if (pos + actualLen > end) return null;
+                pos += actualLen;
+                return new RpcParam(name, "date", $"({actualLen} bytes)", null, null, isOutput, isDefault);
+            }
+            // ── TIME (0x29), DATETIME2 (0x2A), DATETIMEOFFSET (0x2B) ──
+            case 0x29: case 0x2A: case 0x2B:
+            {
+                if (pos >= end) return null;
+                byte scale = buffer[pos]; pos++;
+                string typeName = typeId switch { 0x29 => $"time({scale})", 0x2A => $"datetime2({scale})", _ => $"datetimeoffset({scale})" };
+                if (pos >= end) return null;
+                byte actualLen = buffer[pos]; pos++;
+                if (actualLen == 0) return new RpcParam(name, typeName, "NULL", null, null, isOutput, isDefault);
+                if (pos + actualLen > end) return null;
+                pos += actualLen;
+                return new RpcParam(name, typeName, $"({actualLen} bytes)", null, null, isOutput, isDefault);
+            }
+
+            // ── NCHARTYPE (0xEF) — fixed-width Unicode ──
+            case 0xEF:
+            {
+                var (typeName, strVal) = ReadNVarCharFull(buffer, ref pos, end);
+                if (typeName is null) return null;
+                typeName = typeName.Replace("nvarchar", "nchar");
+                string display = strVal is null ? "NULL" : $"'{Truncate(strVal, 200)}'";
+                return new RpcParam(name, typeName, display, strVal, null, isOutput, isDefault);
+            }
+
+            // ── BIGCHARTYPE (0xAD) — fixed-width ANSI ──
+            case 0xAD:
+            {
+                if (pos + 7 > end) return null;
+                ushort maxLen = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
+                pos += 2 + 5; // maxLen + collation
+                string typeName = $"char({maxLen})";
+                var (strVal, _) = ReadVarCharValue(buffer, ref pos, end, maxLen);
+                string display = strVal is null ? "NULL" : $"'{Truncate(strVal, 200)}'";
+                return new RpcParam(name, typeName, display, strVal, null, isOutput, isDefault);
+            }
+
+            // ── VECTORTYPE (0xF5) — SQL Server vector type ──
+            // TYPE_INFO: 2-byte maxLen + 1 byte properties
+            // Value: 2-byte actualLen + data
+            // Vector header (8 bytes): magic(0xA9) + version(0x01) + dimensions(2 LE) + elementType(1) + reserved(3)
+            // Followed by dimensions × elementSize raw bytes
+            case 0xF5:
+            {
+                if (pos + 3 > end) return null;
+                ushort maxLen = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
+                pos += 2;
+                byte vectorProps = buffer[pos]; pos++; // properties byte
+                // Value: 2-byte actual length + data
+                if (pos + 2 > end) return null;
+                ushort actualLen = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
+                pos += 2;
+                if (actualLen == 0xFFFF)
+                {
+                    string nullTypeName = $"vector({maxLen})";
+                    return new RpcParam(name, nullTypeName, "NULL", null, null, isOutput, isDefault);
+                }
+                if (pos + actualLen > end) return null;
+                string display;
+                string typeName;
+                if (actualLen >= 8 && buffer[pos] == 0xA9) // validate magic number
+                {
+                    ushort dimensions = (ushort)(buffer[pos + 2] | (buffer[pos + 3] << 8));
+                    byte elementType = buffer[pos + 4];
+                    typeName = $"vector({dimensions})";
+                    int headerSize = 8;
+                    int dataBytes = actualLen - headerSize;
+                    if (elementType == 0x00 && dataBytes == dimensions * 4) // float32
+                    {
+                        var values = new float[dimensions];
+                        for (int i = 0; i < dimensions; i++)
+                            values[i] = BitConverter.ToSingle(buffer, pos + headerSize + i * 4);
+                        display = $"[{string.Join(", ", values.Select(v => v.ToString("G")))}]";
+                    }
+                    else
+                    {
+                        display = FormatHex(buffer, pos + headerSize, dataBytes, 64);
+                    }
+                }
+                else
+                {
+                    typeName = $"vector({maxLen})";
+                    display = FormatHex(buffer, pos, actualLen, 64);
+                }
+                pos += actualLen;
+                return new RpcParam(name, typeName, display, null, null, isOutput, isDefault);
+            }
+
+            // ── BINARYTYPE (0xAD) / IMAGE (0x22) / TEXT (0x23) / NTEXT (0x63) — legacy LOB types ──
+            case 0x22: case 0x23: case 0x63:
+            {
+                // These have complex TEXT_PTR structures; skip as opaque
+                return null;
+            }
+
+            // ── JSONTYPE (0xF4) — JSON PLP type (UTF-8) ──
+            // TYPE_INFO: just the type byte (no additional metadata)
+            // Value: PLP encoding (8-byte total length + 4-byte chunks + zero terminator)
+            case 0xF4:
+            {
+                // No additional TYPE_INFO bytes for JSON
+                // Read PLP value
+                if (pos + 8 > end) return null;
+                ulong plpLen = BitConverter.ToUInt64(buffer, pos);
+                pos += 8;
+                if (plpLen == 0xFFFFFFFFFFFFFFFF)
+                    return new RpcParam(name, "json", "NULL", null, null, isOutput, isDefault);
+                var plpData = new List<byte>();
+                while (pos + 4 <= end)
+                {
+                    uint chunkLen = BitConverter.ToUInt32(buffer, pos);
+                    pos += 4;
+                    if (chunkLen == 0) break;
+                    if (pos + (int)chunkLen > end) return null;
+                    for (int c = 0; c < (int)chunkLen; c++)
+                        plpData.Add(buffer[pos + c]);
+                    pos += (int)chunkLen;
+                }
+                string jsonStr = System.Text.Encoding.UTF8.GetString(plpData.ToArray());
+                string display = jsonStr.Length > 200 ? $"'{jsonStr[..200]}...'" : $"'{jsonStr}'";
+                return new RpcParam(name, "json", display, jsonStr, null, isOutput, isDefault);
+            }
+
+            default:
+                return null;
+        }
+    }
+
+    // ── RPC value-reading helpers ────────────────────────────────────
+
+    /// <summary>Reads NVARCHAR type info + value, returns (typeName, stringValue).</summary>
+    private static (string? TypeName, string? StringValue) ReadNVarCharFull(byte[] buffer, ref int pos, int end)
+    {
+        if (pos + 7 > end) return (null, null);
+        ushort maxLen = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
+        pos += 2;
+        pos += 5; // collation
+        string typeName = maxLen == 0xFFFF ? "nvarchar(max)" : $"nvarchar({maxLen / 2})";
+
+        if (maxLen == 0xFFFF)
+        {
+            // PLP format
+            if (pos + 8 > end) return (typeName, null);
+            ulong totalLen = BitConverter.ToUInt64(buffer, pos);
+            pos += 8;
+            if (totalLen == 0xFFFFFFFFFFFFFFFE) return (typeName, null); // NULL sentinel
+            if (totalLen == 0) return (typeName, ""); // empty
+
+            var sb = new StringBuilder();
+            while (pos + 4 <= end)
+            {
+                uint chunkLen = (uint)(buffer[pos] | (buffer[pos + 1] << 8)
+                    | (buffer[pos + 2] << 16) | (buffer[pos + 3] << 24));
+                pos += 4;
+                if (chunkLen == 0) break;
+                if (pos + (int)chunkLen > end) break;
+                sb.Append(Encoding.Unicode.GetString(buffer, pos, (int)chunkLen));
+                pos += (int)chunkLen;
+            }
+            return (typeName, sb.ToString());
+        }
+        else
+        {
+            if (pos + 2 > end) return (typeName, null);
+            ushort actualLen = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
+            pos += 2;
+            if (actualLen == 0xFFFF) return (typeName, null); // NULL
+            if (pos + actualLen > end) return (typeName, null);
+            string result = Encoding.Unicode.GetString(buffer, pos, actualLen);
+            pos += actualLen;
+            return (typeName, result);
+        }
+    }
+
+    /// <summary>Reads VARCHAR value (ANSI), returns (string, byteCount).</summary>
+    private static (string? Value, int ByteCount) ReadVarCharValue(byte[] buffer, ref int pos, int end, ushort maxLen)
+    {
+        if (maxLen == 0xFFFF)
+        {
+            var (str, _) = ReadPlpAsString(buffer, ref pos, end);
+            return (str, 0);
+        }
+        if (pos + 2 > end) return (null, 0);
+        ushort actualLen = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
+        pos += 2;
+        if (actualLen == 0xFFFF) return (null, 0); // NULL
+        if (pos + actualLen > end) return (null, 0);
+        string result = Encoding.ASCII.GetString(buffer, pos, actualLen);
+        pos += actualLen;
+        return (result, actualLen);
+    }
+
+    /// <summary>Reads VARBINARY value, returns (byte[], byteCount).</summary>
+    private static (byte[]? Value, int ByteCount) ReadVarBinaryValue(byte[] buffer, ref int pos, int end, ushort maxLen)
+    {
+        if (maxLen == 0xFFFF)
+        {
+            return ReadPlpAsBytes(buffer, ref pos, end);
+        }
+        if (pos + 2 > end) return (null, 0);
+        ushort actualLen = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
+        pos += 2;
+        if (actualLen == 0xFFFF) return (null, 0); // NULL
+        if (pos + actualLen > end) return (null, 0);
+        byte[] result = new byte[actualLen];
+        Buffer.BlockCopy(buffer, pos, result, 0, actualLen);
+        pos += actualLen;
+        return (result, actualLen);
+    }
+
+    /// <summary>Reads a PLP stream and returns its contents as a UTF-16LE string.</summary>
+    private static (string? Value, int ByteCount) ReadPlpAsString(byte[] buffer, ref int pos, int end)
+    {
+        if (pos + 8 > end) return (null, 0);
+        ulong totalLen = BitConverter.ToUInt64(buffer, pos);
+        pos += 8;
+        if (totalLen == 0xFFFFFFFFFFFFFFFE) return (null, 0);
+        if (totalLen == 0) return ("", 0);
+
+        var sb = new StringBuilder();
+        int byteCount = 0;
+        while (pos + 4 <= end)
+        {
+            uint chunkLen = (uint)(buffer[pos] | (buffer[pos + 1] << 8)
+                | (buffer[pos + 2] << 16) | (buffer[pos + 3] << 24));
+            pos += 4;
+            if (chunkLen == 0) break;
+            if (pos + (int)chunkLen > end) break;
+            sb.Append(Encoding.Unicode.GetString(buffer, pos, (int)chunkLen));
+            byteCount += (int)chunkLen;
+            pos += (int)chunkLen;
+        }
+        return (sb.ToString(), byteCount);
+    }
+
+    /// <summary>Reads a PLP stream and returns its contents as a byte array.</summary>
+    private static (byte[]? Value, int ByteCount) ReadPlpAsBytes(byte[] buffer, ref int pos, int end)
+    {
+        if (pos + 8 > end) return (null, 0);
+        ulong totalLen = BitConverter.ToUInt64(buffer, pos);
+        pos += 8;
+        if (totalLen == 0xFFFFFFFFFFFFFFFE) return (null, 0);
+        if (totalLen == 0) return (Array.Empty<byte>(), 0);
+
+        using var ms = new MemoryStream();
+        while (pos + 4 <= end)
+        {
+            uint chunkLen = (uint)(buffer[pos] | (buffer[pos + 1] << 8)
+                | (buffer[pos + 2] << 16) | (buffer[pos + 3] << 24));
+            pos += 4;
+            if (chunkLen == 0) break;
+            if (pos + (int)chunkLen > end) break;
+            ms.Write(buffer, pos, (int)chunkLen);
+            pos += (int)chunkLen;
+        }
+        byte[] result = ms.ToArray();
+        return (result, result.Length);
+    }
+
+    /// <summary>Decodes a SQL DECIMAL/NUMERIC value from its binary TDS representation.</summary>
+    private static string DecodeDecimal(byte[] buffer, int pos, int actualLen, byte scale)
+    {
+        if (actualLen < 1) return "(0 bytes)";
+        byte sign = buffer[pos]; // 0 = negative, 1 = positive
+        int dataLen = actualLen - 1;
+        if (dataLen <= 0) return "0";
+
+        // Read the integer value (little-endian, up to 16 bytes = 128 bits)
+        // Use decimal for up to 12 bytes, fall back to string for larger
+        if (dataLen <= 12)
+        {
+            decimal intPart = 0;
+            decimal multiplier = 1;
+            for (int i = 0; i < dataLen; i++)
+            {
+                intPart += buffer[pos + 1 + i] * multiplier;
+                multiplier *= 256;
+            }
+            for (int i = 0; i < scale; i++)
+                intPart /= 10;
+            if (sign == 0) intPart = -intPart;
+            return intPart.ToString();
+        }
+        return FormatHex(buffer, pos, actualLen, 32);
+    }
+
+    private static string FormatHex(byte[] buffer, int offset, int length, int maxHexChars)
+    {
+        int show = Math.Min(length, maxHexChars / 2);
+        var sb = new StringBuilder("0x", 2 + show * 2 + 5);
+        for (int i = 0; i < show; i++)
+            sb.Append(buffer[offset + i].ToString("X2"));
+        if (show < length)
+            sb.Append("...");
+        return sb.ToString();
+    }
+
+    private static string Truncate(string s, int maxLen)
+        => s.Length <= maxLen ? s : s[..maxLen] + "...";
+
+    private static void SkipPlpValue(byte[] buffer, ref int pos, int end)
+    {
+        if (pos + 8 > end) return;
+        ulong totalLen = BitConverter.ToUInt64(buffer, pos);
+        pos += 8;
+        if (totalLen == 0xFFFFFFFFFFFFFFFE || totalLen == 0) return;
+        while (pos + 4 <= end)
+        {
+            uint chunkLen = (uint)(buffer[pos] | (buffer[pos + 1] << 8)
+                | (buffer[pos + 2] << 16) | (buffer[pos + 3] << 24));
+            pos += 4;
+            if (chunkLen == 0) break;
+            if (pos + (int)chunkLen > end) break;
+            pos += (int)chunkLen;
+        }
+    }
+
+    private static bool SkipBVarChar(byte[] buffer, ref int pos, int end)
+    {
+        if (pos >= end) return false;
+        byte len = buffer[pos]; pos++;
+        int byteLen = len * 2;
+        if (pos + byteLen > end) return false;
+        pos += byteLen;
+        return true;
+    }
+
+    private static bool SkipUShortVarChar(byte[] buffer, ref int pos, int end)
+    {
+        if (pos + 2 > end) return false;
+        ushort len = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
+        pos += 2;
+        int byteLen = len * 2;
+        if (pos + byteLen > end) return false;
+        pos += byteLen;
+        return true;
+    }
+
+    private static ushort ReadUInt16(byte[] buffer, ref int pos, int end)
+    {
+        if (pos + 2 > end) return 0;
+        ushort val = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
+        pos += 2;
+        return val;
+    }
+
+    private static string GetWellKnownRpcName(ushort procId) =>
+        procId switch
+        {
+            1 => "sp_cursor",
+            2 => "sp_cursoropen",
+            3 => "sp_cursorprepare",
+            4 => "sp_cursorexecute",
+            5 => "sp_cursorunprepare",
+            6 => "sp_cursorfetch",
+            7 => "sp_cursoroption",
+            8 => "sp_cursorclose",
+            10 => "sp_executesql",
+            11 => "sp_prepare",
+            12 => "sp_execute",
+            13 => "sp_prepexec",
+            14 => "sp_prepexecrpc",
+            15 => "sp_unprepare",
+            _ => $"sp_unknown({procId})"
+        };
+
+    private sealed record RpcParam(
+        string Name,
+        string TypeName,
+        string DisplayValue,
+        string? StringValue,
+        int? IntValue,
+        bool IsOutput,
+        bool IsDefault);
 }

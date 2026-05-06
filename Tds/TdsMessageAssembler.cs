@@ -19,11 +19,13 @@ public sealed class TdsMessageAssembler
     /// </summary>
     public IEnumerable<string> ProcessPacket(TdsPacketHeader header, byte[] buffer, int payloadOffset, int payloadLength)
     {
-        // Only assemble Tabular Result packets — these contain the token stream
-        // that can span multiple packets
-        if (header.Type == (byte)TdsPacketType.TabularResult)
+        // Assemble multi-packet messages: Tabular Result (token stream),
+        // RPC Request, and SQL Batch can all span multiple TDS packets.
+        if (header.Type == (byte)TdsPacketType.TabularResult
+            || header.Type == (byte)TdsPacketType.RpcRequest
+            || header.Type == (byte)TdsPacketType.SqlBatch)
         {
-            if (!_assembling)
+            if (!_assembling || _currentType != header.Type)
             {
                 _payloadBuffer.SetLength(0);
                 _currentType = header.Type;
@@ -39,8 +41,20 @@ public sealed class TdsMessageAssembler
                 byte[] fullPayload = _payloadBuffer.ToArray();
                 _payloadBuffer.SetLength(0);
 
-                // Parse the complete token stream
-                return TdsTokenParser.ParseTabularResult(fullPayload, 0, fullPayload.Length);
+                if (header.Type == (byte)TdsPacketType.TabularResult)
+                    return TdsTokenParser.ParseTabularResult(fullPayload, 0, fullPayload.Length);
+
+                // Build a synthetic header so ParseSinglePacket sees the full assembled length
+                var assembledHeader = new TdsPacketHeader
+                {
+                    Type = header.Type,
+                    Status = header.Status,
+                    Length = (ushort)Math.Min(fullPayload.Length + TdsPacketHeader.HeaderSize, ushort.MaxValue),
+                    Spid = header.Spid,
+                    PacketId = header.PacketId,
+                    Window = header.Window
+                };
+                return ParseSinglePacket(assembledHeader, fullPayload, 0, fullPayload.Length);
             }
 
             // Not EOM yet — still assembling
@@ -72,7 +86,10 @@ public sealed class TdsMessageAssembler
         }
 
         if (header.Type == (byte)TdsPacketType.RpcRequest)
-            yield return $"  RPC Request payload: {length} bytes";
+        {
+            foreach (string line in TdsTokenParser.ParseRpcRequest(buffer, offset, length))
+                yield return line;
+        }
 
         if (header.Type == (byte)TdsPacketType.Attention)
             yield return "  Attention signal (cancel request)";
