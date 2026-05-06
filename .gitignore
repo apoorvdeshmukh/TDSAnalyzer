@@ -41,3 +41,6 @@ TestResults/
 
 # Dump files
 *.tdscap
+
+# Log files (per-connection output from --log)
+*.txt

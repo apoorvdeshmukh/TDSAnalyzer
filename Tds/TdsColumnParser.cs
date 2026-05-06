@@ -55,6 +55,7 @@ public enum TdsDataType : byte
     Variant = 0x62,        // SQL_VARIANT
     Xml = 0xF1,            // XML (PLP)
     Udt = 0xF0,            // CLR UDT (PLP)
+    Json = 0xF4,           // JSON (PLP, UTF-8)
 
     // Special
     SSVariant = 0x62,      // SQL_VARIANT
@@ -326,6 +327,12 @@ public static class TdsColumnParser
                         maxLen = -1; // PLP
                         break;
 
+                    // JSON (PLP, UTF-8) — TYPE_INFO is just the type byte, no additional metadata
+                    case (byte)TdsDataType.Json:
+                        typeName = "json";
+                        maxLen = -1; // PLP
+                        break;
+
                     // SQL_VARIANT
                     case (byte)TdsDataType.Variant:
                         if (pos + 4 > end) goto done;
@@ -352,6 +359,15 @@ public static class TdsColumnParser
                         if (pos + 2 > end) goto done;
                         { ushort aLen = (ushort)(payload[pos] | (payload[pos + 1] << 8)); pos += 2 + aLen * 2; }
                         typeName = "udt";
+                        break;
+
+                    // VECTOR type (0xF5): 2-byte maxlen + 1 byte properties
+                    case 0xF5:
+                        if (pos + 3 > end) goto done;
+                        maxLen = (ushort)(payload[pos] | (payload[pos + 1] << 8));
+                        pos += 2;
+                        pos++; // properties/sub-type byte
+                        typeName = "vector";
                         break;
 
                     default:
@@ -521,8 +537,9 @@ public static class TdsColumnParser
                         break;
                     }
 
-                    // XML (PLP)
+                    // XML / JSON / UDT (PLP)
                     case (byte)TdsDataType.Xml:
+                    case (byte)TdsDataType.Json:
                     case (byte)TdsDataType.Udt:
                     {
                         if (pos + 8 > end) goto done;
@@ -544,9 +561,12 @@ public static class TdsColumnParser
                                 plpData.Add(payload[pos + c]);
                             pos += (int)chunkLen;
                         }
-                        values[i] = col.TypeByte == (byte)TdsDataType.Xml
-                            ? Encoding.Unicode.GetString(plpData.ToArray())
-                            : $"0x{Convert.ToHexString(plpData.ToArray())}";
+                        values[i] = col.TypeByte switch
+                        {
+                            (byte)TdsDataType.Xml => Encoding.Unicode.GetString(plpData.ToArray()),
+                            (byte)TdsDataType.Json => Encoding.UTF8.GetString(plpData.ToArray()),
+                            _ => $"0x{Convert.ToHexString(plpData.ToArray())}"
+                        };
                         break;
                     }
 
@@ -565,6 +585,26 @@ public static class TdsColumnParser
                             if (pos + varLen > end) goto done;
                             values[i] = $"<sql_variant:{varLen}B>";
                             pos += varLen;
+                        }
+                        break;
+                    }
+
+                    // VECTOR type (0xF5): 2-byte length prefix + data
+                    // Header: magic(0xA9) + version(0x01) + dimensions(2 LE) + elementType(1) + reserved(3)
+                    case 0xF5:
+                    {
+                        if (pos + 2 > end) goto done;
+                        ushort len = (ushort)(payload[pos] | (payload[pos + 1] << 8));
+                        pos += 2;
+                        if (len == 0xFFFF)
+                        {
+                            values[i] = "NULL";
+                        }
+                        else
+                        {
+                            if (pos + len > end) goto done;
+                            values[i] = DecodeVectorValue(payload, pos, len);
+                            pos += len;
                         }
                         break;
                     }
@@ -703,6 +743,7 @@ public static class TdsColumnParser
                     }
 
                     case (byte)TdsDataType.Xml:
+                    case (byte)TdsDataType.Json:
                     case (byte)TdsDataType.Udt:
                     {
                         if (pos + 8 > end) goto done;
@@ -720,9 +761,12 @@ public static class TdsColumnParser
                                 plpData.Add(payload[pos + c]);
                             pos += (int)chunkLen;
                         }
-                        values[i] = col.TypeByte == (byte)TdsDataType.Xml
-                            ? Encoding.Unicode.GetString(plpData.ToArray())
-                            : $"0x{Convert.ToHexString(plpData.ToArray())}";
+                        values[i] = col.TypeByte switch
+                        {
+                            (byte)TdsDataType.Xml => Encoding.Unicode.GetString(plpData.ToArray()),
+                            (byte)TdsDataType.Json => Encoding.UTF8.GetString(plpData.ToArray()),
+                            _ => $"0x{Convert.ToHexString(plpData.ToArray())}"
+                        };
                         break;
                     }
 
@@ -735,6 +779,19 @@ public static class TdsColumnParser
                         if (pos + varLen > end) goto done;
                         values[i] = $"<sql_variant:{varLen}B>";
                         pos += varLen;
+                        break;
+                    }
+
+                    // VECTOR type (0xF5)
+                    case 0xF5:
+                    {
+                        if (pos + 2 > end) goto done;
+                        ushort len = (ushort)(payload[pos] | (payload[pos + 1] << 8));
+                        pos += 2;
+                        if (len == 0xFFFF) { values[i] = "NULL"; break; }
+                        if (pos + len > end) goto done;
+                        values[i] = DecodeVectorValue(payload, pos, len);
+                        pos += len;
                         break;
                     }
 
@@ -907,6 +964,37 @@ public static class TdsColumnParser
                 ? $"0x{Convert.ToHexString(buf, pos, len)}"
                 : $"0x{Convert.ToHexString(buf, pos, 64)}... ({len}B)"
         };
+    }
+
+    /// <summary>
+    /// Decodes a vector value from its binary representation.
+    /// Header format (8 bytes): magic(0xA9) + version(0x01) + dimensions(2 LE uint16) + elementType(1) + reserved(3)
+    /// Followed by dimensions × elementSize bytes of raw element data.
+    /// Reference: dotnet/SqlClient SqlVector.cs
+    /// </summary>
+    private static string DecodeVectorValue(byte[] buf, int pos, int len)
+    {
+        if (len < 8 || buf[pos] != 0xA9)
+            return len <= 64
+                ? $"0x{Convert.ToHexString(buf, pos, len)}"
+                : $"0x{Convert.ToHexString(buf, pos, 64)}... ({len}B)";
+
+        ushort dimensions = (ushort)(buf[pos + 2] | (buf[pos + 3] << 8));
+        byte elementType = buf[pos + 4];
+        int dataBytes = len - 8;
+
+        // elementType 0x00 = float32
+        if (elementType == 0x00 && dataBytes == dimensions * sizeof(float))
+        {
+            var values = new float[dimensions];
+            for (int i = 0; i < dimensions; i++)
+                values[i] = BitConverter.ToSingle(buf, pos + 8 + i * 4);
+            return $"[{string.Join(", ", values.Select(v => v.ToString("G")))}]";
+        }
+
+        return dataBytes <= 64
+            ? $"0x{Convert.ToHexString(buf, pos + 8, dataBytes)}"
+            : $"0x{Convert.ToHexString(buf, pos + 8, 64)}... ({dataBytes}B)";
     }
 
     private static string GetTypeName(byte type) => type switch

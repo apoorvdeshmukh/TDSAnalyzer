@@ -46,7 +46,6 @@ Options:
   --hex                  Show hex dump of each packet payload
   --dump <filepath>      Write per-connection binary dumps (e.g. capture_001.tdscap)
   --log <filepath>       Write per-connection human-readable logs (e.g. capture_001.txt)
-  --passthrough          Pure proxy mode: forward bytes as-is, parse on the side
   --read <filepath>      Read and display a .tdscap dump file offline
   --help, -h             Show help
 ```
@@ -78,24 +77,11 @@ AcceptTcpClientAsync (listen loop)
 - **Thread safety**: `SemaphoreSlim` serializes dump writes; `ConnectionLogger` uses a lock for text output
 - **Isolation**: Each connection has its own `TcpClient` to SQL Server — server responses never cross connections
 
-### Two Forwarding Modes
+### Forwarding
 
-| | Inspect (default) | Passthrough (`--passthrough`) |
-|---|---|---|
-| **Forwarding** | After reading complete TDS packet | Immediately on `ReadAsync` |
-| **Latency** | Packet-aligned (small delay) | Zero processing delay |
-| **Parsing** | Guaranteed packet boundaries | Best-effort reassembly |
-| **Use case** | Detailed analysis | Production-safe proxying |
+The proxy forwards raw bytes immediately on `ReadAsync` with zero processing delay. TDS parsing is performed on the side via a reassembly buffer — it never blocks or delays forwarding.
 
-#### Inspect Mode (`ForwardAsync`)
-1. Read exactly 8 bytes (TDS header)
-2. Parse header → extract packet length
-3. Read exact payload bytes
-4. Parse tokens → log
-5. Forward complete packet to destination
-
-#### Passthrough Mode (`ForwardPassthroughAsync`)
-1. Read whatever bytes are available
+1. Read whatever bytes are available from source
 2. Forward immediately to destination
 3. Accumulate bytes in reassembly buffer
 4. Extract complete TDS packets from buffer → parse → log
@@ -108,7 +94,7 @@ AcceptTcpClientAsync (listen loop)
 |------|------|-----------|---------|
 | 0x01 | SQL Batch | C→S | SQL text extracted and displayed |
 | 0x02 | Pre-TDS7 Login | C→S | Size only |
-| 0x03 | RPC Request | C→S | Size only |
+| 0x03 | RPC Request | C→S | Full RPC parsing: procedure name, SQL text, all parameters with types and values |
 | 0x04 | Tabular Result | S→C | Full token stream parsing |
 | 0x06 | Attention | C→S | Cancel signal |
 | 0x07 | Bulk Load | C→S | Size only |
@@ -209,6 +195,8 @@ COLMETADATA + ROW tokens are accumulated and displayed as formatted ASCII tables
 | Date/Time | `DATE`, `TIME`, `DATETIME2`, `DATETIMEOFFSET` |
 | String (USHORT len) | `VARCHAR`, `NVARCHAR`, `CHAR`, `NCHAR` |
 | Binary (USHORT len) | `VARBINARY`, `BINARY` |
+| Vector | `VECTOR` (0xF5) — decoded as float arrays `[0.1, 0.2, ...]` |
+| JSON | `JSON` (0xF4) — PLP-encoded UTF-8, displayed as raw JSON string |
 | Large/PLP | `TEXT`, `NTEXT`, `IMAGE`, `XML`, `UDT`, `SQL_VARIANT` |
 
 #### CekTable Handling (Always Encrypted)
@@ -243,7 +231,7 @@ Files can be read offline with `--read capture_001.tdscap`.
 
 2. **Per-connection isolation** — Each TCP connection gets its own dump file, log file, assembler state, and server connection. No shared mutable state between connections.
 
-3. **Parse-on-the-side** — In passthrough mode, forwarding is never delayed by parsing. The reassembly buffer operates independently.
+3. **Parse-on-the-side** — Forwarding is never delayed by parsing. The reassembly buffer operates independently.
 
 4. **Graceful TLS handling** — After TLS negotiation, Login7 is encrypted. The proxy detects TLS ApplicationData (`0x17`) and logs it clearly rather than showing parse errors.
 
@@ -287,5 +275,4 @@ Files can be read offline with `--read capture_001.tdscap`.
 
 - **Encrypted connections**: After TLS handshake, Login7 and subsequent packets encrypted within the TLS tunnel cannot be parsed. The proxy logs these as "TLS ApplicationData".
 - **TDS over TLS**: The proxy only works when the SQL Server connection is unencrypted or during the initial PreLogin/TLS negotiation phase. Once full TLS is established, only packet-level metadata (type, length, direction) is visible.
-- **RPC Request parsing**: RPC payloads (sp_execute, sp_prepexec, etc.) are logged with their size but parameter-level decoding is not yet implemented.
 - **Bulk Load**: Bulk insert payloads are logged with size only.
