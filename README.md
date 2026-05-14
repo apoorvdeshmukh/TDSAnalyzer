@@ -61,9 +61,16 @@ Options:
   --verbose, -v          Show detailed TDS token information
   --hex                  Show hex dump of each packet payload
   --dump <filepath>      Write per-connection binary dumps (e.g. capture_001.tdscap)
-  --log <filepath>       Write per-connection human-readable logs (e.g. capture_001.txt)
+  --log <filepath>       Write human-readable logs.
+                          - Proxy mode: per-connection files (e.g. capture_001.txt).
+                          - --read on .tdscap: combined output to the given file.
+                          - --read on .pcap/.pcapng: combined output to the given
+                            file AND a per-connection file (capture_001.txt,
+                            capture_002.txt, ...) for each TDS conversation.
+                         All output is also echoed to the console.
   --passthrough          Pure proxy mode: forward bytes as-is, parse on the side
-  --read <filepath>      Read and display a .tdscap dump file offline
+  --read <filepath>      Read a capture file offline (.tdscap, .pcap, or .pcapng).
+                         For pcap/pcapng files, use --server-port to identify the SQL side.
   --help, -h             Show this help message
 ```
 
@@ -84,6 +91,14 @@ dotnet run -- --server sqlserver.local --dump capture --log capture
 
 # Read a previously captured dump file offline
 dotnet run -- --read capture_001.tdscap --verbose
+
+# Read a Wireshark capture (auto-detected by magic bytes; supports .pcap and .pcapng).
+# Use --server-port to tell TDSAnalyzer which side of each TCP flow is SQL Server.
+dotnet run -- --read traffic.pcapng --server-port 1433 --verbose
+
+# Same as above, but also write a combined log to traffic.txt and one per-connection
+# file per TDS conversation (traffic_001.txt, traffic_002.txt, ...).
+dotnet run -- --read traffic.pcapng --server-port 1433 --verbose --log traffic.txt
 ```
 
 Then point your client at `localhost:11433` (or whatever `--listen-port` you chose) instead of the real SQL Server address:
