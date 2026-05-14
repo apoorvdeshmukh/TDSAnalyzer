@@ -23,7 +23,8 @@ TDSAnalyzer/
 ├── Program.cs                  # CLI entry point, argument parsing
 ├── Proxy/
 │   ├── TcpProxy.cs             # Core proxy engine, connection management
-│   └── DumpReader.cs           # Offline .tdscap file reader
+│   ├── DumpReader.cs           # Offline .tdscap file reader
+│   └── PcapReader.cs           # Offline Wireshark .pcap / .pcapng reader + TCP reassembly
 ├── Tds/
 │   ├── TdsPacketType.cs        # TDS packet type enum + display names
 │   ├── TdsPacketHeader.cs      # 8-byte TDS header parser
@@ -45,8 +46,12 @@ Options:
   --verbose, -v          Show detailed TDS token information
   --hex                  Show hex dump of each packet payload
   --dump <filepath>      Write per-connection binary dumps (e.g. capture_001.tdscap)
-  --log <filepath>       Write per-connection human-readable logs (e.g. capture_001.txt)
-  --read <filepath>      Read and display a .tdscap dump file offline
+  --log <filepath>       Write human-readable logs. Proxy mode: per-connection files
+                         (capture_001.txt). --read on .tdscap: combined file. --read
+                         on .pcap/.pcapng: combined file PLUS per-connection files
+                         (capture_001.txt, capture_002.txt, ...) for each TDS
+                         conversation. Output is also echoed to the console.
+  --read <filepath>      Read a capture file offline (.tdscap, .pcap, or .pcapng)
   --help, -h             Show help
 ```
 
@@ -72,7 +77,7 @@ AcceptTcpClientAsync (listen loop)
   ...
 ```
 
-- **Connection ID**: Auto-incrementing counter (`Interlocked.Increment`), shown as `[Conn#001]` in all output
+- **Connection ID**: Auto-incrementing counter (`Interlocked.Increment`), shown as `[Conn#001]` in all output. Offline pcap/pcapng reads use the same `[Conn#NNN]` convention — IDs are assigned in the order each TCP flow first carries a **valid TDS packet** (one bidirectional flow = one `Conn#`). TCP flows on the SQL port that never produce a TDS payload (e.g. SqlClient parallel-IP race losers, port scans) are tracked internally but suppressed from the output and reported as a single summary line.
 - **Per-connection dump files**: Each connection gets its own `.tdscap` binary + `.txt` human log
 - **Thread safety**: `SemaphoreSlim` serializes dump writes; `ConnectionLogger` uses a lock for text output
 - **Isolation**: Each connection has its own `TcpClient` to SQL Server — server responses never cross connections

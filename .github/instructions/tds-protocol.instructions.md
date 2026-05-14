@@ -47,10 +47,33 @@ In TDS 7.2+ (which is all modern SQL Server), DONE body is **12 bytes**, not 8:
 
 ```
 Offset  Size  Field
-0       2     Status (bitmask: 0x0001=DONE_MORE, 0x0010=DONE_COUNT, 0x0020=DONE_ERROR, etc.)
-2       2     CurCmd (current SQL command type)
+0       2     Status (bitmask, see below)
+2       2     CurCmd (current SQL command type — application-defined per MS-TDS,
+              the spec assigns no names; the parser surfaces it as raw hex only)
 4       8     RowCount (uint64, only valid if DONE_COUNT is set)
 ```
+
+**Status flags (MS-TDS §2.2.7.5–7):**
+
+| Value  | Name           | Meaning |
+|--------|----------------|---------|
+| 0x0000 | DONE_FINAL     | Implied when no other bits are set. |
+| 0x0001 | DONE_MORE      | More tokens follow for the same request. |
+| 0x0002 | DONE_ERROR     | An error occurred for the corresponding statement. |
+| 0x0004 | DONE_INXACT    | A transaction is in progress on the connection. |
+| 0x0010 | DONE_COUNT     | `RowCount` is meaningful. |
+| 0x0020 | DONE_ATTN      | DONE was triggered by an attention/cancel. |
+| 0x0100 | DONE_SRVERROR  | Server error (used with DONE_ERROR). |
+
+`TdsTokenParser.DescribeDoneStatus` decodes these flags into a `|`-joined name list; unknown bits are preserved as raw hex so the output is lossless.
+
+### ORDER Token (0xA9)
+
+Ushort-length-prefixed. Body is a packed array of 2-byte 1-based ColNum ordinals
+into the most recent COLMETADATA. `Length` is the byte count of the array, so
+the number of ORDER BY columns = `Length / 2`. The token does **not** carry ASC/DESC.
+The parser also looks up column names from `currentColumns` when available and
+emits `OrderBy: col[N] Name, col[M] Name, …`.
 
 ### RETURNVALUE Token (0xAC)
 

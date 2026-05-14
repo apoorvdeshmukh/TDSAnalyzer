@@ -18,6 +18,7 @@ applyTo: "**"
 | `Program.cs` | CLI argument parsing, mode dispatch | `Main()` |
 | `Proxy/TcpProxy.cs` | TCP proxy engine (`TdsProxy` class), per-connection logging, dump/log file management | `RunAsync()`, `ForwardPassthroughAsync()` |
 | `Proxy/DumpReader.cs` | Offline `.tdscap` file reader, frame parsing | `ReadDumpAsync()` |
+| `Proxy/PcapReader.cs` | Offline Wireshark `.pcap` / `.pcapng` reader; link-layer + IP + TCP decode + per-flow TCP reassembly feeding the existing TDS pipeline; per-connection log file fan-out via `WriteFlowLine` | `ReadPcapAsync()`, `TdsFlowProcessor.ProcessTcpSegment()`, `TdsFlowProcessor.Dispose()` |
 | `Tds/TdsPacketType.cs` | Packet type enum (0x01–0x12) | — |
 | `Tds/TdsPacketHeader.cs` | 8-byte TDS header parser | `Parse()` |
 | `Tds/TdsMessageAssembler.cs` | Multi-packet message reassembly for TabularResult, RPC, SQLBatch | `ProcessPacket()` |
@@ -62,6 +63,7 @@ pos += 2;
 | New CLI flag | `Program.cs` (argument parsing) + `TcpProxy.cs` (usage) |
 | New PreLogin option | `TdsTokenParser.cs` (`ParsePreLogin` method) |
 | New Feature Extension | `TdsTokenParser.cs` (feature ID constant + switch case in `ParseFeatureExtAck` and `ParseLogin7FeatureExt`) |
+| New link-layer / pcap format | `Proxy/PcapReader.cs` (`ProcessFrame` switch case + new `LinkType*` constant) |
 
 ## Dump File Format (.tdscap)
 

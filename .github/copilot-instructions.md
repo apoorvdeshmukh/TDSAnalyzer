@@ -13,7 +13,8 @@ TDSAnalyzer/
 ├── Program.cs                  # CLI entry point, argument parsing
 ├── Proxy/
 │   ├── TcpProxy.cs             # Core proxy engine, per-connection logging
-│   └── DumpReader.cs           # Offline .tdscap binary file reader
+│   ├── DumpReader.cs           # Offline .tdscap binary file reader
+│   └── PcapReader.cs           # Offline Wireshark .pcap / .pcapng reader + TCP reassembly
 ├── Tds/
 │   ├── TdsPacketType.cs        # TDS packet type enum (0x01–0x12)
 │   ├── TdsPacketHeader.cs      # 8-byte TDS header parser

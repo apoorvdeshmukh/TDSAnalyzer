@@ -140,6 +140,29 @@ public enum TokenLengthClass
 public static class TdsTokenParser
 {
     /// <summary>
+    /// Decodes the 2-byte DONE/DONEPROC/DONEINPROC status bitfield into the
+    /// spec-named flags from MS-TDS §2.2.7.5–7. Bits not named by the spec are
+    /// preserved as raw hex so nothing is lost.
+    /// </summary>
+    private static string DescribeDoneStatus(ushort status)
+    {
+        if (status == 0x0000) return "DONE_FINAL";
+
+        var parts = new List<string>(4);
+        ushort known = 0;
+        if ((status & 0x0001) != 0) { parts.Add("DONE_MORE");      known |= 0x0001; }
+        if ((status & 0x0002) != 0) { parts.Add("DONE_ERROR");     known |= 0x0002; }
+        if ((status & 0x0004) != 0) { parts.Add("DONE_INXACT");    known |= 0x0004; }
+        if ((status & 0x0010) != 0) { parts.Add("DONE_COUNT");     known |= 0x0010; }
+        if ((status & 0x0020) != 0) { parts.Add("DONE_ATTN");      known |= 0x0020; }
+        if ((status & 0x0100) != 0) { parts.Add("DONE_SRVERROR");  known |= 0x0100; }
+
+        ushort unknown = (ushort)(status & ~known);
+        if (unknown != 0) parts.Add($"0x{unknown:X4}");
+        return string.Join(" | ", parts);
+    }
+
+    /// <summary>
     /// Parses tokens from a Tabular Result packet payload and returns
     /// human-readable descriptions of each token found.
     /// Tracks COLMETADATA to decode ROW/NBCROW tokens and format result sets.
@@ -180,7 +203,7 @@ public static class TdsTokenParser
                         ushort curCmd = (ushort)(payload[pos + 2] | (payload[pos + 3] << 8));
                         // DoneRowCount is 8 bytes in TDS 7.2+
                         long rowCount = BitConverter.ToInt64(payload, pos + 4);
-                        yield return $"  Token: {tokenName} (0x{token:X2}) | Status: 0x{status:X4} | CurCmd: 0x{curCmd:X4} | RowCount: {rowCount}";
+                        yield return $"  Token: {tokenName} (0x{token:X2}) | Status: 0x{status:X4} ({DescribeDoneStatus(status)}) | CurCmd: 0x{curCmd:X4} | RowCount: {rowCount}";
                         pos += 12;
                     }
                     else if (pos + 8 <= end)
@@ -190,7 +213,7 @@ public static class TdsTokenParser
                         ushort curCmd = (ushort)(payload[pos + 2] | (payload[pos + 3] << 8));
                         long rowCount = (uint)(payload[pos + 4] | (payload[pos + 5] << 8)
                             | (payload[pos + 6] << 16) | (payload[pos + 7] << 24));
-                        yield return $"  Token: {tokenName} (0x{token:X2}) | Status: 0x{status:X4} | CurCmd: 0x{curCmd:X4} | RowCount: {rowCount}";
+                        yield return $"  Token: {tokenName} (0x{token:X2}) | Status: 0x{status:X4} ({DescribeDoneStatus(status)}) | CurCmd: 0x{curCmd:X4} | RowCount: {rowCount}";
                         pos += 8;
                     }
                     else
@@ -329,7 +352,31 @@ public static class TdsTokenParser
                     if (pos + 2 > end) { yield return $"  Token: {tokenName} (0x{token:X2}) [truncated]"; yield break; }
                     ushort tokenLen = (ushort)(payload[pos] | (payload[pos + 1] << 8));
                     pos += 2;
-                    yield return $"  Token: {tokenName} (0x{token:X2}) | Length: {tokenLen}";
+
+                    // Each ColNum is a 2-byte 1-based ordinal into the most
+                    // recent COLMETADATA. Spec: MS-TDS §2.2.7.18.
+                    int bodyEnd = Math.Min(pos + tokenLen, end);
+                    var ordinals = new List<string>(tokenLen / 2);
+                    int p = pos;
+                    while (p + 2 <= bodyEnd)
+                    {
+                        ushort ordinal = (ushort)(payload[p] | (payload[p + 1] << 8));
+                        p += 2;
+                        string label;
+                        if (currentColumns is not null && ordinal >= 1 && ordinal <= currentColumns.Count)
+                        {
+                            string colName = currentColumns[ordinal - 1].Name;
+                            label = string.IsNullOrEmpty(colName) ? $"col[{ordinal}]" : $"col[{ordinal}] {colName}";
+                        }
+                        else
+                        {
+                            label = $"col[{ordinal}]";
+                        }
+                        ordinals.Add(label);
+                    }
+
+                    string orderBy = ordinals.Count > 0 ? " | OrderBy: " + string.Join(", ", ordinals) : "";
+                    yield return $"  Token: {tokenName} (0x{token:X2}) | Length: {tokenLen}{orderBy}";
                     pos += tokenLen;
                     break;
                 }
