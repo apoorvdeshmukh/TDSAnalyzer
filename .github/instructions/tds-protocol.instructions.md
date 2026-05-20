@@ -180,10 +180,13 @@ Used in Login7 (client) and FEATUREEXTACK (server):
 ## Common Mistakes
 
 1. **DONE is 12 bytes, not 8** — In TDS 7.2+, rowcount is 8 bytes (uint64), making DONE body 2+2+8=12 bytes total. Reading only 8 bytes corrupts subsequent token parsing.
-2. **RETURNVALUE is not length-prefixed** — It has inline fields (ParamOrdinal, ParamName, etc.) that must be parsed individually.
-3. **String encoding** — All TDS strings are UTF-16LE. B_VARCHAR length is in characters (multiply by 2 for bytes). US_VARCHAR length is also in characters.
-4. **Collation** — NVARCHAR/VARCHAR/CHAR TYPE_INFO includes 5 bytes of collation data after maxlength. Don't skip this.
-5. **PLP sentinel** — `0xFFFFFFFFFFFFFFFE` (uint64) means "unknown total length, read chunks". `0xFFFFFFFFFFFFFFFF` means NULL.
+2. **RETURNVALUE is not length-prefixed** — It has inline fields (ParamOrdinal, ParamName, etc.) that must be parsed individually. Treating the leading 2 bytes as a token length silently skips a tiny `ParamOrdinal` value (usually 0) and then reads the next byte (`ParamName` length, usually 0) as a bogus token type.
+3. **Server PreLogin response uses Type=0x04 (TabularResult)** — Per MS-TDS §2.2.4.2 the server's reply to the client PreLogin packet is delivered in a Tabular Result packet, but its payload is a PreLogin option list, not a token stream. Routing by header `Type` alone yields a bogus `Token: 0x00 (unrecognized)`. The assembler must detect this by content (payload first byte 0x00–0x07 = PreLogin option, 0x14–0x17 = TLS record) and dispatch to `ParsePreLogin`.
+4. **TLS Finished is encrypted** — Once a side sends `ChangeCipherSpec (0x14)`, every subsequent Handshake (0x16) record on that side is ciphertext. Do not decode the byte at offset 5 as a handshake message type; report it as "(encrypted, likely Finished)".
+5. **LOGINACK ProgName is fixed-width with trailing NULs** — The wire encoding pads the server program name with `\0` characters and a server build version (Major/Minor/BuildHi/BuildLo) follows immediately after. Use `.TrimEnd('\0')` and read the 4 trailing bytes.
+6. **String encoding** — All TDS strings are UTF-16LE. B_VARCHAR length is in characters (multiply by 2 for bytes). US_VARCHAR length is also in characters.
+7. **Collation** — NVARCHAR/VARCHAR/CHAR TYPE_INFO includes 5 bytes of collation data after maxlength. Don't skip this.
+8. **PLP sentinel** — `0xFFFFFFFFFFFFFFFE` (uint64) means "unknown total length, read chunks". `0xFFFFFFFFFFFFFFFF` means NULL.
 
 ## Keeping This File Up to Date
 

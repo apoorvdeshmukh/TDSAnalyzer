@@ -302,9 +302,13 @@ public static class TdsTokenParser
                     if (pos + 2 > end) { yield return $"  Token: {tokenName} (0x{token:X2}) [truncated]"; yield break; }
                     ushort tokenLen = (ushort)(payload[pos] | (payload[pos + 1] << 8));
                     pos += 2;
-                    byte changeType = pos < end ? payload[pos] : (byte)0;
+                    int bodyEnd = Math.Min(pos + tokenLen, end);
+                    byte changeType = pos < bodyEnd ? payload[pos] : (byte)0;
                     string changeDesc = GetEnvChangeDescription(changeType);
-                    yield return $"  Token: {tokenName} (0x{token:X2}) | ChangeType: 0x{changeType:X2} ({changeDesc}) | Length: {tokenLen}";
+                    int bodyPos = pos + 1; // past ChangeType byte
+                    string detail = TryFormatEnvChangeBody(changeType, payload, bodyPos, bodyEnd);
+                    string suffix = string.IsNullOrEmpty(detail) ? "" : $" | {detail}";
+                    yield return $"  Token: {tokenName} (0x{token:X2}) | ChangeType: 0x{changeType:X2} ({changeDesc}) | Length: {tokenLen}{suffix}";
                     pos += tokenLen;
                     break;
                 }
@@ -322,10 +326,24 @@ public static class TdsTokenParser
                         uint tdsVersion = (uint)((payload[pos + 1] << 24) | (payload[pos + 2] << 16) | (payload[pos + 3] << 8) | payload[pos + 4]);
                         byte progNameLen = payload[pos + 5];
                         string progName = string.Empty;
-                        if (pos + 6 + progNameLen * 2 <= pos + tokenLen)
-                            progName = Encoding.Unicode.GetString(payload, pos + 6, progNameLen * 2);
+                        int progNameByteLen = progNameLen * 2;
+                        if (pos + 6 + progNameByteLen <= pos + tokenLen)
+                            progName = Encoding.Unicode.GetString(payload, pos + 6, progNameByteLen).TrimEnd('\0');
 
-                        yield return $"  Token: {tokenName} (0x{token:X2}) | Interface: {(iface == 1 ? "SQL" : $"0x{iface:X2}")} | TDSVersion: 0x{tdsVersion:X8} | Server: {progName}";
+                        // After ProgName: MajorVer(1B) | MinorVer(1B) | BuildNumHi(1B) | BuildNumLo(1B)
+                        string versionSuffix = "";
+                        int verPos = pos + 6 + progNameByteLen;
+                        if (verPos + 4 <= pos + tokenLen)
+                        {
+                            byte major = payload[verPos];
+                            byte minor = payload[verPos + 1];
+                            byte buildHi = payload[verPos + 2];
+                            byte buildLo = payload[verPos + 3];
+                            int build = (buildHi << 8) | buildLo;
+                            versionSuffix = $" | Version: {major}.{minor}.{build}";
+                        }
+
+                        yield return $"  Token: {tokenName} (0x{token:X2}) | Interface: {(iface == 1 ? "SQL" : $"0x{iface:X2}")} | TDSVersion: 0x{tdsVersion:X8} | Server: {progName}{versionSuffix}";
                     }
                     else
                     {
@@ -335,15 +353,43 @@ public static class TdsTokenParser
                     break;
                 }
 
-                // ── RETURNVALUE (variable-length) ───────────────────────────
+                // ── RETURNVALUE (no length prefix — walk MS-TDS §2.2.7.18) ──
+                // Shape: ParamOrdinal(2) + ParamName(B_VARCHAR) + Status(1) +
+                //        UserType(4 in TDS 7.2+) + Flags(2) + TYPE_INFO + Value
+                // We decode the header fields (ordinal/name/status), then bail out
+                // because reading TYPE_INFO+VALUE requires the full RPC value reader.
                 case TdsTokenType.ReturnValue:
                 {
                     if (pos + 2 > end) { yield return $"  Token: {tokenName} (0x{token:X2}) [truncated]"; yield break; }
-                    ushort tokenLen = (ushort)(payload[pos] | (payload[pos + 1] << 8));
+                    ushort paramOrdinal = (ushort)(payload[pos] | (payload[pos + 1] << 8));
                     pos += 2;
-                    yield return $"  Token: {tokenName} (0x{token:X2}) | Length: {tokenLen}";
-                    pos += tokenLen;
-                    break;
+
+                    if (pos >= end) { yield return $"  Token: {tokenName} (0x{token:X2}) | Ordinal: {paramOrdinal} [truncated]"; yield break; }
+                    byte nameLen = payload[pos]; pos++;
+                    string paramName = "";
+                    if (nameLen > 0)
+                    {
+                        int nameByteLen = nameLen * 2;
+                        if (pos + nameByteLen > end) { yield return $"  Token: {tokenName} (0x{token:X2}) | Ordinal: {paramOrdinal} [truncated]"; yield break; }
+                        paramName = Encoding.Unicode.GetString(payload, pos, nameByteLen);
+                        pos += nameByteLen;
+                    }
+
+                    if (pos >= end) { yield return $"  Token: {tokenName} (0x{token:X2}) | Ordinal: {paramOrdinal} | Name: {paramName} [truncated]"; yield break; }
+                    byte rvStatus = payload[pos]; pos++;
+                    string statusDesc = rvStatus switch
+                    {
+                        0x01 => "OUTPUT",
+                        0x02 => "USERDEFINED",
+                        _ => $"0x{rvStatus:X2}"
+                    };
+
+                    string displayName = string.IsNullOrEmpty(paramName)
+                        ? "(unnamed)"
+                        : (paramName.StartsWith('@') ? paramName : $"@{paramName}");
+                    yield return $"  Token: {tokenName} (0x{token:X2}) | Ordinal: {paramOrdinal} | Name: {displayName} | Status: {statusDesc} — value not decoded, stopping stream";
+                    // TODO: decode UserType(4) + Flags(2) + TYPE_INFO + Value to continue parsing
+                    yield break;
                 }
 
                 // ── ORDER (variable-length) ─────────────────────────────────
@@ -401,7 +447,10 @@ public static class TdsTokenParser
                         uint dataLen = (uint)(payload[pos] | (payload[pos + 1] << 8) | (payload[pos + 2] << 16) | (payload[pos + 3] << 24));
                         pos += 4;
                         string featureName = GetFeatureIdName(featureId);
-                        yield return $"    Feature: {featureName} (0x{featureId:X2}) | DataLength: {dataLen}";
+                        int dataEnd = Math.Min(pos + (int)dataLen, end);
+                        string featureDetail = TryFormatFeatureExtAckData(featureId, payload, pos, dataEnd);
+                        string detailSuffix = string.IsNullOrEmpty(featureDetail) ? "" : $" | {featureDetail}";
+                        yield return $"    Feature: {featureName} (0x{featureId:X2}) | DataLength: {dataLen}{detailSuffix}";
                         pos += (int)dataLen;
                     }
                     break;
@@ -506,8 +555,9 @@ public static class TdsTokenParser
                 // ── DATACLASSIFICATION (special — complex nested structure) ──
                 case TdsTokenType.DataClassification:
                 {
-                    yield return $"  Token: {tokenName} (0x{token:X2}) — sensitivity classification data";
-                    // Complex nested structure — stop parsing
+                    // MS-TDS §2.2.7.4: no length prefix; remainder of stream cannot be
+                    // safely skipped without walking the entire structure.
+                    yield return $"  Token: {tokenName} (0x{token:X2}) — sensitivity classification data (not decoded; remainder of stream skipped)";
                     yield break;
                 }
 
@@ -802,6 +852,7 @@ public static class TdsTokenParser
     {
         int end = offset + length;
         int pos = offset;
+        bool cipherSpecChanged = false;
 
         while (pos + 5 <= end)
         {
@@ -828,27 +879,39 @@ public static class TdsTokenParser
                 _ => $"0x{tlsVersion:X4}"
             };
 
-            // If this is a Handshake record, try to identify the handshake message type
+            // Handshake records that follow ChangeCipherSpec on the same side are
+            // encrypted (the Finished message), so the byte at offset 5 is ciphertext
+            // — not a handshake type. Suppress the bogus "(type 0x??)" decode.
             string handshakeDetail = "";
-            if (contentType == 0x16 && pos + 5 < end)
+            if (contentType == 0x16)
             {
-                byte hsType = payload[pos + 5];
-                handshakeDetail = hsType switch
+                if (cipherSpecChanged)
                 {
-                    0x01 => " (ClientHello)",
-                    0x02 => " (ServerHello)",
-                    0x0B => " (Certificate)",
-                    0x0C => " (ServerKeyExchange)",
-                    0x0D => " (CertificateRequest)",
-                    0x0E => " (ServerHelloDone)",
-                    0x10 => " (ClientKeyExchange)",
-                    0x0F => " (CertificateVerify)",
-                    0x14 => " (Finished)",
-                    _ => $" (type 0x{hsType:X2})"
-                };
+                    handshakeDetail = " (encrypted, likely Finished)";
+                }
+                else if (pos + 5 < end)
+                {
+                    byte hsType = payload[pos + 5];
+                    handshakeDetail = hsType switch
+                    {
+                        0x01 => " (ClientHello)",
+                        0x02 => " (ServerHello)",
+                        0x0B => " (Certificate)",
+                        0x0C => " (ServerKeyExchange)",
+                        0x0D => " (CertificateRequest)",
+                        0x0E => " (ServerHelloDone)",
+                        0x10 => " (ClientKeyExchange)",
+                        0x0F => " (CertificateVerify)",
+                        0x14 => " (Finished)",
+                        _ => $" (type 0x{hsType:X2})"
+                    };
+                }
             }
 
             yield return $"  TLS: {typeName}{handshakeDetail} | {versionName} | {recordLen} bytes";
+
+            if (contentType == 0x14)
+                cipherSpecChanged = true;
 
             int advance = 5 + recordLen;
             if (pos + advance > end)
@@ -924,6 +987,152 @@ public static class TdsTokenParser
             20 => "Routing",
             _ => $"Type {changeType}"
         };
+
+    /// <summary>
+    /// Reads an ENVCHANGE token body (after ChangeType) and returns a human-readable
+    /// rendering of the new/old values for the well-known subtypes. The body shape
+    /// is <c>NewValue OldValue</c> where each side is encoded per subtype.
+    /// Returns an empty string when the subtype is not understood.
+    /// </summary>
+    private static string TryFormatEnvChangeBody(byte changeType, byte[] payload, int pos, int end)
+    {
+        try
+        {
+            switch (changeType)
+            {
+                // B_VARCHAR new + B_VARCHAR old
+                case 1:   // Database
+                case 2:   // Language
+                case 3:   // CharacterSet
+                case 4:   // PacketSize
+                case 5:   // SortId
+                case 6:   // SortFlags
+                case 13:  // DatabaseMirroringPartner
+                case 19:  // UserInstance
+                {
+                    string? newVal = ReadBVarChar(payload, ref pos, end);
+                    string? oldVal = ReadBVarChar(payload, ref pos, end);
+                    if (newVal is null) return "";
+                    return $"New: '{newVal}' | Old: '{oldVal ?? ""}'";
+                }
+
+                // BYTELEN new + BYTELEN old (binary)
+                case 7:   // SqlCollation (5 bytes each)
+                case 8:   // BeginTransaction (8-byte XactID)
+                case 9:   // CommitTransaction
+                case 10:  // RollbackTransaction
+                case 11:  // EnlistDTCTransaction
+                case 12:  // DefectTransaction
+                case 15:  // PromoteTransaction
+                case 16:  // TransactionManagerAddress
+                case 17:  // TransactionEnded
+                case 18:  // ResetConnectionAck (typically empty)
+                {
+                    byte[]? newVal = ReadBVarBin(payload, ref pos, end);
+                    byte[]? oldVal = ReadBVarBin(payload, ref pos, end);
+                    string newHex = newVal is null ? "" : (newVal.Length == 0 ? "(empty)" : FormatHex(newVal, 0, newVal.Length, 32));
+                    string oldHex = oldVal is null ? "" : (oldVal.Length == 0 ? "(empty)" : FormatHex(oldVal, 0, oldVal.Length, 32));
+                    return $"New: {newHex} | Old: {oldHex}";
+                }
+
+                // Routing — special: USHORT length + (BYTE protocol + USHORT port + US_VARCHAR server) + USHORT oldLen + old bytes
+                case 20:
+                {
+                    if (pos + 2 > end) return "";
+                    ushort routingDataLen = (ushort)(payload[pos] | (payload[pos + 1] << 8));
+                    pos += 2;
+                    int routingEnd = pos + routingDataLen;
+                    if (routingEnd > end || pos + 3 > routingEnd) return "";
+                    byte protocol = payload[pos]; pos++;
+                    ushort port = (ushort)(payload[pos] | (payload[pos + 1] << 8)); pos += 2;
+                    if (pos + 2 > routingEnd) return $"Protocol: {protocol} | Port: {port}";
+                    ushort serverCharLen = (ushort)(payload[pos] | (payload[pos + 1] << 8));
+                    pos += 2;
+                    int serverByteLen = serverCharLen * 2;
+                    string server = "";
+                    if (pos + serverByteLen <= routingEnd)
+                    {
+                        server = Encoding.Unicode.GetString(payload, pos, serverByteLen);
+                    }
+                    return $"Protocol: {protocol} | Port: {port} | Server: '{server}'";
+                }
+
+                default:
+                    return "";
+            }
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    /// <summary>
+    /// Reads a B_VARCHAR (1-byte char count + UTF-16LE chars). Advances <paramref name="pos"/>.
+    /// Returns <c>null</c> when the buffer is truncated.
+    /// </summary>
+    private static string? ReadBVarChar(byte[] payload, ref int pos, int end)
+    {
+        if (pos >= end) return null;
+        byte charLen = payload[pos]; pos++;
+        int byteLen = charLen * 2;
+        if (pos + byteLen > end) return null;
+        string s = charLen > 0 ? Encoding.Unicode.GetString(payload, pos, byteLen) : "";
+        pos += byteLen;
+        return s;
+    }
+
+    /// <summary>
+    /// Reads a BYTELEN-prefixed byte string (1-byte length + bytes). Advances <paramref name="pos"/>.
+    /// Returns <c>null</c> when the buffer is truncated.
+    /// </summary>
+    private static byte[]? ReadBVarBin(byte[] payload, ref int pos, int end)
+    {
+        if (pos >= end) return null;
+        byte len = payload[pos]; pos++;
+        if (pos + len > end) return null;
+        byte[] result = new byte[len];
+        Array.Copy(payload, pos, result, 0, len);
+        pos += len;
+        return result;
+    }
+
+    /// <summary>
+    /// Renders the first-byte payload of a FEATUREEXTACK feature ack for the common
+    /// boolean/version-style features so the log shows what the server enabled.
+    /// </summary>
+    private static string TryFormatFeatureExtAckData(byte featureId, byte[] payload, int pos, int end)
+    {
+        if (pos >= end) return "";
+        byte first = payload[pos];
+        switch (featureId)
+        {
+            case 0x04: // COLUMNENCRYPTION
+                return $"Version: {first}";
+            case 0x05: // GLOBALTRANSACTIONS
+                return $"Flags: 0x{first:X2}";
+            case 0x08: // AZURESQLSUPPORT
+                return $"Flags: 0x{first:X2}";
+            case 0x09: // DATACLASSIFICATION
+            {
+                string s = $"Version: {first}";
+                if (pos + 1 < end) s += $" | Enabled: {payload[pos + 1]}";
+                return s;
+            }
+            case 0x0A: // UTF8SUPPORT
+                return $"Enabled: {first}";
+            case 0x0B: // SQLDNSCACHING
+                return $"Enabled: {first}";
+            case 0x0D: // JSONSUPPORT
+                return $"Version: {first}";
+            case 0x0E: // VECTORSUPPORT
+                return $"Version: {first}";
+            case 0x0F: // ENHANCEDROUTINGSUPPORT
+                return $"Version: {first}";
+            default:
+                return "";
+        }
+    }
 
     // ═══════════════════════════════════════════════════════════════════
     //  RPC Request (0x03) parsing

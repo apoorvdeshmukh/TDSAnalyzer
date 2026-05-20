@@ -16,7 +16,7 @@ applyTo: "**"
 | File | Responsibility | Key Methods |
 |------|---------------|-------------|
 | `Program.cs` | CLI argument parsing, mode dispatch | `Main()` |
-| `Proxy/TcpProxy.cs` | TCP proxy engine (`TdsProxy` class), per-connection logging, dump/log file management | `RunAsync()`, `ForwardPassthroughAsync()` |
+| `Proxy/TcpProxy.cs` | TCP proxy engine (`TdsProxy` class), per-connection logging, dump/log file management, sequence-ordered output queue (`ConnectionLogger`) | `RunAsync()`, `ForwardPassthroughAsync()`, `ConnectionLogger.NextSequence()`, `ConnectionLogger.WriteOrdered()`, `ConnectionLogger.FlushPending()` |
 | `Proxy/DumpReader.cs` | Offline `.tdscap` file reader, frame parsing | `ReadDumpAsync()` |
 | `Proxy/PcapReader.cs` | Offline Wireshark `.pcap` / `.pcapng` reader; link-layer + IP + TCP decode + per-flow TCP reassembly feeding the existing TDS pipeline; per-connection log file fan-out via `WriteFlowLine` | `ReadPcapAsync()`, `TdsFlowProcessor.ProcessTcpSegment()`, `TdsFlowProcessor.Dispose()` |
 | `Tds/TdsPacketType.cs` | Packet type enum (0x01–0x12) | — |
@@ -29,14 +29,22 @@ applyTo: "**"
 
 ```
 Client ──TCP──► TdsProxy.ForwardPassthroughAsync(C→S) ──TCP──► SQL Server
-                     │  (raw bytes forwarded immediately)
+                     │  (1) arrivalTime = DateTime.Now   ← captured BEFORE forward
+                     │  (2) sequence    = log.NextSequence()
+                     │  (3) raw bytes forwarded immediately
                      ├── Reassembly buffer → TdsPacketHeader.Parse()
                      ├── TdsMessageAssembler.ProcessPacket() → accumulate
                      │       └── (on EOM) → TdsTokenParser.Parse*() → IEnumerable<string>
-                     ├── Console output
-                     ├── .txt log file (human-readable)
-                     └── .tdscap dump file (binary)
+                     ├── .tdscap dump file (arrivalTime + direction + raw bytes)
+                     └── log.WriteOrdered(sequence, lines)
+                             └── priority queue drains in strict sequence order →
+                                 ├── Console (under static _consoleLock for cross-conn atomicity)
+                                 └── per-connection .txt log file
 ```
+
+**Ordering guarantees:**
+- Within a connection, lines appear in true byte-arrival order across both directions — not lock-acquisition order.
+- Across connections, each connection's multi-line block emits atomically to the console (no interleaving at block granularity); block-vs-block ordering across connections is approximately arrival order but not strictly serialized.
 
 ## Parser Output Convention
 
