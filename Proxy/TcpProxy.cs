@@ -30,11 +30,27 @@ public sealed class ProxyOptions
 /// <summary>
 /// Writes lines to both the console and an optional per-connection text log file.
 /// Thread-safe for concurrent C→S / S→C writers via internal lock.
+///
+/// Per-packet output is written via <see cref="WriteOrdered"/> using a monotonically
+/// increasing sequence number assigned at byte-arrival time (see <see cref="NextSequence"/>).
+/// The logger holds back later-sequence blocks until earlier ones arrive, so the
+/// file order always matches the order the proxy actually received the bytes —
+/// not the order in which the two concurrent forwarding tasks happened to win
+/// the logger lock.
+///
+/// A process-wide <see cref="_consoleLock"/> additionally serializes console emission
+/// across every connection so multi-line packet blocks from different connections
+/// never interleave on stdout. Per-connection file writes are protected only by
+/// the per-instance <c>_lock</c> (separate files cannot collide with each other).
 /// </summary>
 sealed class ConnectionLogger : IDisposable
 {
     private readonly StreamWriter? _writer;
     private readonly object _lock = new();
+    private static readonly object _consoleLock = new();
+    private int _sequenceCounter;
+    private int _nextExpected = 1;
+    private readonly SortedDictionary<int, IReadOnlyList<string>> _pending = new();
 
     public ConnectionLogger(string? logPath)
     {
@@ -42,11 +58,106 @@ sealed class ConnectionLogger : IDisposable
             _writer = new StreamWriter(logPath, append: false, encoding: System.Text.Encoding.UTF8) { AutoFlush = true };
     }
 
+    /// <summary>
+    /// Reserves the next sequence number for a packet about to be processed.
+    /// Call this immediately after <c>ReadAsync</c> returns so the sequence reflects
+    /// the true byte-arrival order across both forwarding directions.
+    /// </summary>
+    public int NextSequence() => Interlocked.Increment(ref _sequenceCounter);
+
     public void WriteLine(string line)
     {
-        Console.WriteLine(line);
-        if (_writer is not null)
-            lock (_lock) { _writer.WriteLine(line); }
+        lock (_lock)
+        {
+            lock (_consoleLock) { Console.WriteLine(line); }
+            if (_writer is not null)
+                _writer.WriteLine(line);
+        }
+    }
+
+    /// <summary>
+    /// Writes multiple lines as one atomic unit, bypassing sequence ordering.
+    /// Use this only for connection-level events (open, close, errors) that
+    /// are not part of the per-packet stream.
+    /// </summary>
+    public void WriteLines(IEnumerable<string> lines)
+    {
+        // Materialize once so we can hold the console lock for the shortest
+        // possible window while still emitting the whole block atomically.
+        var snapshot = lines as IReadOnlyList<string> ?? lines.ToList();
+        lock (_lock)
+        {
+            lock (_consoleLock)
+            {
+                foreach (string line in snapshot)
+                    Console.WriteLine(line);
+            }
+            if (_writer is not null)
+            {
+                foreach (string line in snapshot)
+                    _writer.WriteLine(line);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Enqueues <paramref name="lines"/> tagged with <paramref name="sequence"/>.
+    /// Blocks are written to the console and log file in strict sequence order;
+    /// later sequences are held back until all earlier sequences have arrived.
+    /// Empty <paramref name="lines"/> still advances the sequence (used when a
+    /// <c>ReadAsync</c> produced no complete TDS packet).
+    /// </summary>
+    public void WriteOrdered(int sequence, IReadOnlyList<string> lines)
+    {
+        lock (_lock)
+        {
+            _pending[sequence] = lines;
+            while (_pending.TryGetValue(_nextExpected, out var ready))
+            {
+                // Hold the process-wide console lock for the duration of this
+                // block so other connections' blocks cannot wedge in between
+                // our header line and its body lines.
+                lock (_consoleLock)
+                {
+                    foreach (var line in ready)
+                        Console.WriteLine(line);
+                }
+                if (_writer is not null)
+                {
+                    foreach (var line in ready)
+                        _writer.WriteLine(line);
+                }
+                _pending.Remove(_nextExpected);
+                _nextExpected++;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Force-flushes any pending blocks (in sequence order) without waiting for
+    /// missing predecessors. Used on connection close to avoid losing data if
+    /// one direction was torn down before its sequence number could be filled.
+    /// </summary>
+    public void FlushPending()
+    {
+        lock (_lock)
+        {
+            foreach (var kvp in _pending)
+            {
+                lock (_consoleLock)
+                {
+                    foreach (var line in kvp.Value)
+                        Console.WriteLine(line);
+                }
+                if (_writer is not null)
+                {
+                    foreach (var line in kvp.Value)
+                        _writer.WriteLine(line);
+                }
+            }
+            _pending.Clear();
+            _nextExpected = _sequenceCounter + 1;
+        }
     }
 
     public void Dispose() => _writer?.Dispose();
@@ -158,6 +269,9 @@ public sealed class TdsProxy
             clientTcp.Dispose();
             dumpStream?.Dispose();
             dumpLock?.Dispose();
+            // Flush any per-packet blocks still parked in the ordering queue
+            // before emitting the terminal "Connection closed" line.
+            log.FlushPending();
             log.WriteLine($"[{Timestamp()}] [{connTag}] Connection closed: {clientEndpoint}");
         }
     }
@@ -176,6 +290,11 @@ public sealed class TdsProxy
     /// Pure-proxy forwarding: reads raw chunks from <paramref name="source"/>, writes them
     /// immediately to <paramref name="destination"/>, and performs best-effort TDS packet
     /// reassembly and parsing on the side. Parsing never delays forwarding.
+    ///
+    /// Each read reserves a sequence number from the shared <see cref="ConnectionLogger"/>
+    /// the instant bytes arrive. The arrival timestamp is captured at the same moment
+    /// and threaded through both the human-readable log and the binary <c>.tdscap</c>
+    /// dump so both reflect true byte-arrival order, not log-write order.
     /// </summary>
     private async Task ForwardPassthroughAsync(NetworkStream source, NetworkStream destination, PacketDirection direction, string connTag, FileStream? dumpStream, SemaphoreSlim? dumpLock, ConnectionLogger log)
     {
@@ -192,20 +311,30 @@ public sealed class TdsProxy
                 if (bytesRead == 0)
                     break;
 
+                // Capture arrival metadata BEFORE forwarding so timestamps and
+                // sequence numbers reflect true byte-arrival order. The sequence
+                // counter is shared across both directions of this connection.
+                DateTime arrivalTime = DateTime.Now;
+                int sequence = log.NextSequence();
+
                 // Forward immediately — zero processing delay
                 await destination.WriteAsync(readBuffer.AsMemory(0, bytesRead), _cancellationToken);
                 await destination.FlushAsync(_cancellationToken);
 
-                // Dump raw chunk to file if requested
+                // Dump raw chunk to file if requested (uses arrival timestamp)
                 if (dumpStream is not null && dumpLock is not null)
                 {
                     await dumpLock.WaitAsync(_cancellationToken);
-                    try { await WriteDumpEntryAsync(dumpStream, direction, readBuffer.AsMemory(0, bytesRead)); }
+                    try { await WriteDumpEntryAsync(dumpStream, direction, readBuffer.AsMemory(0, bytesRead), arrivalTime); }
                     finally { dumpLock.Release(); }
                 }
 
-                // Best-effort: accumulate bytes and try to parse complete TDS packets
-                reassemblyLen = AccumulateAndParseTds(readBuffer, bytesRead, reassemblyBuffer, reassemblyLen, direction, connTag, assembler, log);
+                // Parse complete TDS packets and accumulate their log lines.
+                // Always enqueue (even when empty) so the sequence advances
+                // and never blocks the other direction.
+                var blockLines = new List<string>(8);
+                reassemblyLen = AccumulateAndParseTds(readBuffer, bytesRead, reassemblyBuffer, reassemblyLen, direction, connTag, assembler, arrivalTime, blockLines);
+                log.WriteOrdered(sequence, blockLines);
             }
         }
         catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
@@ -215,17 +344,20 @@ public sealed class TdsProxy
     }
 
     /// <summary>
-    /// Appends raw bytes to <paramref name="reassemblyBuffer"/>, then extracts and logs
-    /// any complete TDS packets found. Returns the number of leftover bytes still in the
-    /// reassembly buffer (partial packet waiting for more data).
+    /// Appends raw bytes to <paramref name="reassemblyBuffer"/>, then extracts any
+    /// complete TDS packets found and appends their human-readable log lines to
+    /// <paramref name="output"/>. Returns the number of leftover bytes still in the
+    /// reassembly buffer (partial packet waiting for more data). All header lines
+    /// use <paramref name="arrivalTime"/> so timestamps reflect when bytes arrived
+    /// at the proxy, not when the parser happened to flush them.
     /// </summary>
-    private int AccumulateAndParseTds(byte[] data, int dataLength, byte[] reassemblyBuffer, int reassemblyLen, PacketDirection direction, string connTag, TdsMessageAssembler assembler, ConnectionLogger log)
+    private int AccumulateAndParseTds(byte[] data, int dataLength, byte[] reassemblyBuffer, int reassemblyLen, PacketDirection direction, string connTag, TdsMessageAssembler assembler, DateTime arrivalTime, List<string> output)
     {
         // Append new data to the reassembly buffer
         if (reassemblyLen + dataLength > reassemblyBuffer.Length)
         {
             // Overflow — discard buffer and reset (should not happen with well-framed TDS)
-            log.WriteLine($"  [{connTag}] [WARN] Reassembly buffer overflow, resetting ({direction})");
+            output.Add($"  [{connTag}] [WARN] Reassembly buffer overflow, resetting ({direction})");
             reassemblyLen = 0;
         }
         Array.Copy(data, 0, reassemblyBuffer, reassemblyLen, dataLength);
@@ -248,9 +380,9 @@ public sealed class TdsProxy
                 string dirLabel = direction == PacketDirection.ClientToServer ? "CLIENT --> SERVER" : "SERVER --> CLIENT";
                 // Detect TLS ApplicationData (0x17) — this is the encrypted Login7/SSPI payload
                 if (header.Type == 0x17)
-                    log.WriteLine($"[{Timestamp()}] [{connTag}] {dirLabel} | TLS ApplicationData (encrypted Login7/SSPI) — {reassemblyLen - consumed} bytes");
+                    output.Add($"[{Timestamp(arrivalTime)}] [{connTag}] {dirLabel} | TLS ApplicationData (encrypted Login7/SSPI) — {reassemblyLen - consumed} bytes");
                 else
-                    log.WriteLine($"[{Timestamp()}] [{connTag}] {dirLabel} | [PARSE] Unrecognized data (type=0x{header.Type:X2}, len={header.Length}), skipping until resync");
+                    output.Add($"[{Timestamp(arrivalTime)}] [{connTag}] {dirLabel} | [PARSE] Unrecognized data (type=0x{header.Type:X2}, len={header.Length}), skipping until resync");
                 return 0;
             }
 
@@ -258,9 +390,11 @@ public sealed class TdsProxy
             if (consumed + totalLength > reassemblyLen)
                 break; // Incomplete packet — wait for more data
 
-            // Complete TDS packet found — log it
+            // Complete TDS packet found — emit header + parsed body lines into
+            // the shared output buffer. The whole buffer is flushed atomically
+            // by the caller via WriteOrdered(sequence, output).
             string dir = direction == PacketDirection.ClientToServer ? "CLIENT --> SERVER" : "SERVER --> CLIENT";
-            log.WriteLine($"[{Timestamp()}] [{connTag}] {dir} | {header}");
+            output.Add($"[{Timestamp(arrivalTime)}] [{connTag}] {dir} | {header}");
 
             int payloadLength = totalLength - TdsPacketHeader.HeaderSize;
             if (payloadLength > 0)
@@ -268,7 +402,7 @@ public sealed class TdsProxy
                 try
                 {
                     foreach (string line in assembler.ProcessPacket(header, reassemblyBuffer, consumed + TdsPacketHeader.HeaderSize, payloadLength))
-                        log.WriteLine($"  [{connTag}] {line}");
+                        output.Add($"  [{connTag}] {line}");
                 }
                 catch
                 {
@@ -302,10 +436,12 @@ public sealed class TdsProxy
         }
     }
 
-    private static async Task WriteDumpEntryAsync(FileStream dumpStream, PacketDirection direction, ReadOnlyMemory<byte> packet)
+    private static async Task WriteDumpEntryAsync(FileStream dumpStream, PacketDirection direction, ReadOnlyMemory<byte> packet, DateTime arrivalTime)
     {
         // Format: [8-byte Unix timestamp ms big-endian] [1-byte direction: 0=C->S, 1=S->C] [4-byte length big-endian] [raw bytes]
-        long timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        // Timestamp reflects when bytes arrived at the proxy, not when the dump writer
+        // finally got the lock. Cross-direction ordering by timestamp is therefore reliable.
+        long timestamp = new DateTimeOffset(arrivalTime).ToUnixTimeMilliseconds();
         byte[] meta = new byte[13];
         for (int i = 7; i >= 0; i--) { meta[i] = (byte)(timestamp & 0xFF); timestamp >>= 8; }
         meta[8] = direction == PacketDirection.ClientToServer ? (byte)0 : (byte)1;
@@ -321,4 +457,7 @@ public sealed class TdsProxy
 
     private static string Timestamp() =>
         DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff");
+
+    private static string Timestamp(DateTime dt) =>
+        dt.ToString("yyyy-MM-dd HH:mm:ss.fff");
 }

@@ -145,8 +145,10 @@ TDSAnalyzer/
 ├── Program.cs                  # Entry point, CLI argument parsing, graceful shutdown
 ├── TDSAnalyzer.csproj          # .NET 8 project file
 ├── Proxy/
-│   ├── TcpProxy.cs             # TCP proxy: accepts connections, forwards bidirectionally
-│   └── DumpReader.cs           # Offline .tdscap file reader
+│   ├── TcpProxy.cs             # TCP proxy: accepts connections, forwards bidirectionally,
+│   │                          # sequence-ordered per-connection logging
+│   ├── DumpReader.cs           # Offline .tdscap file reader
+│   └── PcapReader.cs           # Offline Wireshark .pcap / .pcapng reader + TCP reassembly
 └── Tds/
     ├── TdsPacketHeader.cs      # 8-byte TDS packet header parsing
     ├── TdsPacketType.cs        # Packet type enum and display names

@@ -79,7 +79,8 @@ AcceptTcpClientAsync (listen loop)
 
 - **Connection ID**: Auto-incrementing counter (`Interlocked.Increment`), shown as `[Conn#001]` in all output. Offline pcap/pcapng reads use the same `[Conn#NNN]` convention — IDs are assigned in the order each TCP flow first carries a **valid TDS packet** (one bidirectional flow = one `Conn#`). TCP flows on the SQL port that never produce a TDS payload (e.g. SqlClient parallel-IP race losers, port scans) are tracked internally but suppressed from the output and reported as a single summary line.
 - **Per-connection dump files**: Each connection gets its own `.tdscap` binary + `.txt` human log
-- **Thread safety**: `SemaphoreSlim` serializes dump writes; `ConnectionLogger` uses a lock for text output
+- **Thread safety**: `SemaphoreSlim` serializes dump writes; `ConnectionLogger` uses a per-instance lock for log/console output plus a process-wide static lock that makes each connection's multi-line packet block atomic on the console.
+- **Arrival-time ordering**: When `ReadAsync` returns, the forwarding task immediately (a) timestamps the packet and (b) reserves a sequence number from `ConnectionLogger.NextSequence()` BEFORE forwarding. Output is then submitted via `ConnectionLogger.WriteOrdered`, which holds back later sequences until earlier ones arrive. The result is that the `.txt` log and console output always reflect true byte-arrival order across both C→S and S→C directions — even though the two directions run as concurrent tasks.
 - **Isolation**: Each connection has its own `TcpClient` to SQL Server — server responses never cross connections
 
 ### Forwarding

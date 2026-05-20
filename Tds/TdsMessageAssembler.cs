@@ -42,7 +42,21 @@ public sealed class TdsMessageAssembler
                 _payloadBuffer.SetLength(0);
 
                 if (header.Type == (byte)TdsPacketType.TabularResult)
+                {
+                    // The server's PreLogin response is also delivered in a Type=0x04
+                    // (Tabular Result) packet per MS-TDS §2.2.4.2, but the payload is a
+                    // PreLogin option list, not a token stream. Detect this by content:
+                    // every real token byte is >= 0x78, so a leading 0x00–0x07 (PreLogin
+                    // option type) or 0x14–0x17 (TLS record content type) means the
+                    // payload should be parsed as PreLogin, not as tokens.
+                    if (fullPayload.Length > 0)
+                    {
+                        byte first = fullPayload[0];
+                        if ((first >= 0x00 && first <= 0x07) || (first >= 0x14 && first <= 0x17))
+                            return TdsTokenParser.ParsePreLogin(fullPayload, 0, fullPayload.Length);
+                    }
                     return TdsTokenParser.ParseTabularResult(fullPayload, 0, fullPayload.Length);
+                }
 
                 // Build a synthetic header so ParseSinglePacket sees the full assembled length
                 var assembledHeader = new TdsPacketHeader
