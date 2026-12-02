@@ -361,13 +361,12 @@ public static class TdsColumnParser
                         typeName = "udt";
                         break;
 
-                    // VECTOR type (0xF5): 2-byte maxlen + 1 byte properties
+                    // VECTOR type (0xF5): 2-byte maxlen (bytes, not dimensions) + 1 byte element type
                     case 0xF5:
                         if (pos + 3 > end) goto done;
                         maxLen = (ushort)(payload[pos] | (payload[pos + 1] << 8));
                         pos += 2;
-                        pos++; // properties/sub-type byte
-                        typeName = "vector";
+                        typeName = FormatVectorType(maxLen, payload[pos++]);
                         break;
 
                     default:
@@ -967,12 +966,24 @@ public static class TdsColumnParser
     }
 
     /// <summary>
+    /// Formats a vector type name from its TYPE_INFO. <paramref name="maxLen"/> is the
+    /// per-value byte length (8-byte header + dimensions × element size), not the
+    /// dimension count. elementType 0x00 = float32, 0x01 = float16.
+    /// </summary>
+    public static string FormatVectorType(int maxLen, byte elementType)
+    {
+        int elementSize = elementType == 0x01 ? 2 : 4;
+        int dimensions = Math.Max(0, (maxLen - 8) / elementSize);
+        return elementType == 0x01 ? $"vector({dimensions}, float16)" : $"vector({dimensions})";
+    }
+
+    /// <summary>
     /// Decodes a vector value from its binary representation.
     /// Header format (8 bytes): magic(0xA9) + version(0x01) + dimensions(2 LE uint16) + elementType(1) + reserved(3)
     /// Followed by dimensions × elementSize bytes of raw element data.
     /// Reference: dotnet/SqlClient SqlVector.cs
     /// </summary>
-    private static string DecodeVectorValue(byte[] buf, int pos, int len)
+    public static string DecodeVectorValue(byte[] buf, int pos, int len)
     {
         if (len < 8 || buf[pos] != 0xA9)
             return len <= 64
@@ -983,12 +994,20 @@ public static class TdsColumnParser
         byte elementType = buf[pos + 4];
         int dataBytes = len - 8;
 
-        // elementType 0x00 = float32
+        // elementType 0x00 = float32, 0x01 = float16
         if (elementType == 0x00 && dataBytes == dimensions * sizeof(float))
         {
             var values = new float[dimensions];
             for (int i = 0; i < dimensions; i++)
                 values[i] = BitConverter.ToSingle(buf, pos + 8 + i * 4);
+            return $"[{string.Join(", ", values.Select(v => v.ToString("G")))}]";
+        }
+
+        if (elementType == 0x01 && dataBytes == dimensions * sizeof(short))
+        {
+            var values = new Half[dimensions];
+            for (int i = 0; i < dimensions; i++)
+                values[i] = BitConverter.ToHalf(buf, pos + 8 + i * 2);
             return $"[{string.Join(", ", values.Select(v => v.ToString("G")))}]";
         }
 

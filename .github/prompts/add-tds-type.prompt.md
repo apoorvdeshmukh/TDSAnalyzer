@@ -18,7 +18,7 @@ Add support for parsing a new SQL Server data type in the TDS protocol analyzer.
 
 5. **Add NBCROW value reading** in `TdsColumnParser.ReadNbcRow()` — same as ROW but skips NULL columns (already handled by the null bitmap). The non-null reading logic should match the ROW case.
 
-6. **Add RPC parameter parsing** in `TdsTokenParser.TryReadRpcParam()` — add a `case` that reads the TYPE_INFO for this type and then reads the parameter value from the wire.
+6. **Add RPC parameter / RETURNVALUE parsing** in `TdsTokenParser.TryReadTypedValue()` (called by `TryReadRpcParam()` and by the RETURNVALUE token) — add a `case` that reads the TYPE_INFO for this type and then reads the value from the wire. Name the type the same way `TryParseColumns()` does.
 
 7. **Test** — Run the proxy against a SQL Server that uses this type. Verify both RPC parameters (sp_executesql/sp_prepexec with the type as a parameter) and result set columns (SELECT returning the type) decode correctly. Use `--verbose --dump capture --log capture` flags.
 
@@ -28,7 +28,7 @@ Add support for parsing a new SQL Server data type in the TDS protocol analyzer.
 - [ ] `TryParseColumns()` case added (COLMETADATA)
 - [ ] `ReadRow()` case added
 - [ ] `ReadNbcRow()` case added
-- [ ] `TryReadRpcParam()` case added
+- [ ] `TryReadTypedValue()` case added (RPC params + RETURNVALUE)
 - [ ] Bounds checking (`if (pos + N > end)`) before every read
 - [ ] Display value is human-readable (not raw hex unless binary type)
 - [ ] Tested with real SQL Server traffic

@@ -11,6 +11,13 @@ bool hexDump = false;
 string? dumpFile = null;
 string? logFile = null;
 string? readFile = null;
+bool tlsIntercept = false;
+string? tlsCertFile = null;
+string? tlsKeyFile = null;
+string? tlsCertPassword = null;
+string? tlsExportCertFile = null;
+string? serverCertFile = null;
+string? serverCertSha256 = null;
 
 for (int i = 0; i < args.Length; i++)
 {
@@ -48,6 +55,27 @@ for (int i = 0; i < args.Length; i++)
             break;
         case "--read" when i + 1 < args.Length:
             readFile = args[++i];
+            break;
+        case "--tls":
+            tlsIntercept = true;
+            break;
+        case "--tls-cert" when i + 1 < args.Length:
+            tlsCertFile = args[++i];
+            break;
+        case "--tls-key" when i + 1 < args.Length:
+            tlsKeyFile = args[++i];
+            break;
+        case "--tls-cert-password" when i + 1 < args.Length:
+            tlsCertPassword = args[++i];
+            break;
+        case "--tls-export-cert" when i + 1 < args.Length:
+            tlsExportCertFile = args[++i];
+            break;
+        case "--server-cert" when i + 1 < args.Length:
+            serverCertFile = args[++i];
+            break;
+        case "--server-cert-sha256" when i + 1 < args.Length:
+            serverCertSha256 = args[++i];
             break;
         case "--help":
         case "-h":
@@ -142,6 +170,38 @@ if (readFile is not null)
 }
 
 // ─── Run the proxy ────────────────────────────────────────────────────────────
+if (!tlsIntercept && (tlsCertFile is not null || tlsKeyFile is not null || tlsCertPassword is not null
+                      || tlsExportCertFile is not null || serverCertFile is not null || serverCertSha256 is not null))
+{
+    Console.Error.WriteLine("--tls-cert, --tls-key, --tls-cert-password, --tls-export-cert, --server-cert and --server-cert-sha256 only take effect together with --tls.");
+    return 1;
+}
+if (tlsKeyFile is not null && tlsCertFile is null)
+{
+    Console.Error.WriteLine("--tls-key needs --tls-cert (the PEM certificate that belongs to the key).");
+    return 1;
+}
+if (serverCertFile is not null && serverCertSha256 is not null)
+{
+    Console.Error.WriteLine("Use either --server-cert or --server-cert-sha256, not both.");
+    return 1;
+}
+if (serverCertSha256 is not null && !TlsSupport.TryParseSha256(serverCertSha256, out _))
+{
+    Console.Error.WriteLine("--server-cert-sha256 must be 64 hex digits (separators ':', '-' and spaces are allowed).");
+    return 1;
+}
+foreach (string? certPath in new[] { tlsCertFile, tlsKeyFile, serverCertFile })
+{
+    if (certPath is not null && !File.Exists(certPath))
+    {
+        Console.Error.WriteLine($"Certificate file not found: {certPath}");
+        return 1;
+    }
+}
+if (tlsIntercept)
+    tlsCertPassword ??= Environment.GetEnvironmentVariable("TDSANALYZER_TLS_CERT_PASSWORD");
+
 var proxy = new TdsProxy(
     new ProxyOptions
     {
@@ -151,11 +211,26 @@ var proxy = new TdsProxy(
         Verbose = verbose,
         HexDump = hexDump,
         DumpFile = dumpFile,
-        LogFile = logFile
+        LogFile = logFile,
+        TlsIntercept = tlsIntercept,
+        TlsCertFile = tlsCertFile,
+        TlsKeyFile = tlsKeyFile,
+        TlsCertPassword = tlsCertPassword,
+        TlsExportCertFile = tlsExportCertFile,
+        ServerCertFile = serverCertFile,
+        ServerCertSha256 = serverCertSha256
     },
     cts.Token);
 
-await proxy.RunAsync();
+try
+{
+    await proxy.RunAsync();
+}
+catch (Exception ex) when (ex is System.Security.Cryptography.CryptographicException or InvalidOperationException or IOException or ArgumentException or UnauthorizedAccessException)
+{
+    Console.Error.WriteLine($"Failed to start proxy: {ex.Message}");
+    return 1;
+}
 return 0;
 
 static void PrintUsage()
@@ -182,17 +257,50 @@ static void PrintUsage()
                                  each TDS conversation. Output is also echoed to console.
           --read <filepath>      Read a capture file offline (.tdscap, .pcap, or .pcapng).
                                  Use --server-port to identify the SQL side of pcap flows.
+          --tls                  Intercept TLS (proxy mode only). The proxy terminates the
+                                 client's TLS session with its own certificate and opens a
+                                 separate TLS session to SQL Server, so encrypted traffic
+                                 is decoded, logged and dumped as plaintext TDS.
+          --tls-cert <file>      Certificate presented to clients: a PKCS#12 file (.pfx/.p12)
+                                 with its private key, or a PEM certificate (private key
+                                 in the same file or given with --tls-key).
+                                 Default: a generated self-signed certificate.
+          --tls-key <file>       PEM private key for a PEM --tls-cert.
+          --tls-cert-password <password>
+                                 Password for the --tls-cert PKCS#12 file or an encrypted
+                                 PEM private key, and for a .pfx/.p12 --tls-export-cert.
+                                 Alternative: environment variable
+                                 TDSANALYZER_TLS_CERT_PASSWORD (keeps it out of the
+                                 process list and shell history).
+          --tls-export-cert <file>
+                                 Write the proxy certificate to a file. A .pfx/.p12 path
+                                 gets PKCS#12 including the private key (reuse it later
+                                 with --tls-cert); any other path gets the public
+                                 certificate as PEM so clients can trust it.
+          --server-cert <file>   SQL Server public certificate (DER or PEM: .cer/.crt/.pem).
+                                 The proxy only accepts a server presenting exactly this
+                                 certificate. Without a pin, any server certificate is
+                                 accepted.
+          --server-cert-sha256 <hex>
+                                 Pin the SQL Server certificate by its SHA-256 hash
+                                 (64 hex digits, ':' '-' or spaces allowed) instead of
+                                 providing the file.
           --help, -h             Show this help message
 
         Prerequisites:
-          - SQL Server on-premises with Force Encryption = No
-          - Client connecting with Encrypt=false
+          - Without --tls: SQL Server with Force Encryption = No and a client using
+            Encrypt=false (encrypted traffic cannot be decoded in this mode).
+          - With --tls: the client must trust the proxy certificate, e.g. connect with
+            TrustServerCertificate=true. Logs and dump files then contain decrypted
+            traffic, including credentials sent in Login7 packets.
 
         Examples:
           TDSAnalyzer --server sqlserver.local
           TDSAnalyzer --listen-port 14330 --server 192.168.1.10 --server-port 1433
           TDSAnalyzer --server sqlserver.local --verbose
           TDSAnalyzer --server sqlserver.local --dump capture.tdscap
+          TDSAnalyzer --server sqlserver.local --tls --server-cert sql-cert.cer --verbose
+          TDSAnalyzer --server sqlserver.local --tls --tls-cert proxy.pfx --tls-cert-password secret
           TDSAnalyzer --read capture.tdscap --verbose
           TDSAnalyzer --read traffic.pcapng --server-port 1433 --verbose
           TDSAnalyzer --read traffic.pcapng --server-port 1433 --log translated.txt

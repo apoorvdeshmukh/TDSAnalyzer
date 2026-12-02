@@ -90,6 +90,8 @@ TYPE_INFO       variable  (same as RPC parameter TYPE_INFO)
 Value           variable  (same as RPC parameter value encoding)
 ```
 
+`TdsTokenParser` decodes TYPE_INFO + Value with `TryReadTypedValue` — the same reader RPC parameters use — and prints `Type:` and `Value:`. Read it on a local cursor; if the type is unsupported the stream stops (the next token boundary is unknown).
+
 ### COLMETADATA Token (0x81)
 
 ```
@@ -108,11 +110,11 @@ TYPE_INFO varies by data type category:
 |----------|-------------------|---------------|
 | FIXEDLENTYPE | 1B type only | INT (0x38), BIGINT (0x7F), BIT (0x32) |
 | BYTELEN_TYPE | 1B type + 1B maxlen | INTN (0x26), BITN (0x68), FLTN (0x6D), GUID (0x24) |
-| USHORTLEN_TYPE | 1B type + 2B maxlen + collation(5B for char types) | NVARCHAR (0xE7), VARCHAR (0xA7), VARBINARY (0xA5) |
+| USHORTLEN_TYPE | 1B type + 2B maxlen + collation(5B, char types only) | with collation: NVARCHAR (0xE7), VARCHAR (0xA7), CHAR (0xAF); without: VARBINARY (0xA5), BINARY (0xAD) |
 | LONGLEN_TYPE | 1B type + 4B maxlen (or PLP 0xFFFF for MAX) | TEXT (0x23), IMAGE (0x22), XML (0xF1) |
 | PRECISION_TYPE | 1B type + 1B maxlen + 1B precision + 1B scale | DECIMALN (0x6A), NUMERICN (0x6C) |
 | SCALED_TYPE | 1B type + 1B scale | TIME (0x29), DATETIME2 (0x2A), DATETIMEOFFSET (0x2B) |
-| VECTOR (0xF5) | 1B type + 2B maxlen + 1B properties | SqlVector binary payload |
+| VECTOR (0xF5) | 1B type + 2B maxlen (**bytes** = 8 + dims × elementSize) + 1B element type (0x00 float32, 0x01 float16) | SqlVector binary payload |
 | JSON (0xF4) | 1B type only (no additional metadata) | PLP-encoded UTF-8 JSON value |
 
 ## Row Value Encoding
@@ -125,7 +127,7 @@ Row values follow the same pattern as TYPE_INFO but contain the actual data:
 | BYTELEN_TYPE | 1B actual-length + data (0 = NULL) |
 | USHORTLEN_TYPE | 2B actual-length + data (0xFFFF = NULL) |
 | LONGLEN_TYPE/PLP | Complex: textptr + timestamp + 4B length + data (classic) or PLP chunks |
-| VECTOR (0xF5) | 2B actual-length + data (SqlVector binary format) |
+| VECTOR (0xF5) | 2B actual-length (0xFFFF = NULL, no header) + data (SqlVector binary format) |
 | JSON (0xF4) | PLP: 8B total-length (0xFFFFFFFFFFFFFFFE=unknown, 0xFFFFFFFFFFFFFFFF=NULL) + 4B chunk-length + data chunks + 0-length terminator. UTF-8 encoded. |
 
 ## SqlVector Binary Format
@@ -137,12 +139,12 @@ Offset  Size  Field
 0       1     Magic byte (0xA9)
 1       1     Version (0x01)
 2       2     Dimensions (uint16 LE)
-4       1     Element type (0x00 = float32)
+4       1     Element type (0x00 = float32, 0x01 = float16)
 5       3     Reserved (zeros)
-8       N*4   Float32 values (N = dimensions, IEEE 754 LE)
+8       N*S   Elements (N = dimensions, S = 4 for float32 / 2 for float16, IEEE 754 LE)
 ```
 
-Total size: 8 + (dimensions × sizeof(element)) bytes.
+Total size: 8 + (dimensions × elementSize) bytes. This is also the TYPE_INFO `maxlen`, so dimensions = (maxlen − 8) / elementSize (`TdsColumnParser.FormatVectorType`). Display names: `vector(N)` (float32), `vector(N, float16)`. Unknown element types fall back to hex.
 
 ## RPC Request (Packet Type 0x03)
 
@@ -187,6 +189,24 @@ Used in Login7 (client) and FEATUREEXTACK (server):
 6. **String encoding** — All TDS strings are UTF-16LE. B_VARCHAR length is in characters (multiply by 2 for bytes). US_VARCHAR length is also in characters.
 7. **Collation** — NVARCHAR/VARCHAR/CHAR TYPE_INFO includes 5 bytes of collation data after maxlength. Don't skip this.
 8. **PLP sentinel** — `0xFFFFFFFFFFFFFFFE` (uint64) means "unknown total length, read chunks". `0xFFFFFFFFFFFFFFFF` means NULL.
+9. **One TDS packet per TLS record (`--tls`)** — SQL Server puts exactly one TDS packet in each TLS record and SNI-based clients (System.Data.SqlClient) drop the connection on a record that holds more. When forwarding decrypted bytes to an `SslStream`, write one TDS packet per `Write` (`WritePacketAlignedAsync`).
+10. **Vector `maxlen` is bytes, not dimensions** — `F5 14 00 00` is `vector(3)`, not `vector(20)`. The byte after maxlen is the element type (0x00 float32, 0x01 float16), not flags. NULL vectors have no 8-byte header, so TYPE_INFO is the only source of dimensions.
+11. **`0xA5` varbinary / `0xAD` binary / `0xAF` char** — Only char types (`0xA7`, `0xAF`) carry the 5-byte collation. Swapping `0xAD`/`0xAF` (or omitting `0xA5`) mis-decodes RPC params and desyncs RETURNVALUE for OUTPUT params: the collation bytes surface as `Token: 0xD0 (unrecognized)`.
+12. **Bulk Load (0x07) spans packets** — It is a COLMETADATA + ROW/NBCROW + DONE stream like a result set. Reassemble to EOM, then reuse `ParseTabularResult`; past 4 MB (`MaxBulkLoadDecodeBytes`) log size only. `SqlBulkCopy` sends `json` columns as `varchar(max)` (PLP `0xA7`), not `0xF4`.
+
+## Encryption Negotiation (PreLogin `ENCRYPTION`, token 0x01)
+
+The server's PreLogin response value (`& 0x03`) decides what TLS covers; `TdsTokenParser.TryGetPreLoginEncryption` extracts it.
+
+| Value | Name | TLS coverage |
+|-------|------|--------------|
+| 0x00 | ENCRYPT_OFF | Login7 only; the rest of the session is plaintext |
+| 0x01 | ENCRYPT_ON | Whole session |
+| 0x02 | ENCRYPT_NOT_SUP | None |
+| 0x03 | ENCRYPT_REQ | Whole session |
+
+- TDS 7.x: the TLS handshake records are wrapped in TDS packets (client→server type `0x12` PreLogin, server→client in the same type the server used for its PreLogin response, `0x04`). After the handshake, TLS records flow directly on the socket (no TDS framing around them).
+- TDS 8.0 (strict, `Encrypt=Strict`): the client sends a TLS ClientHello (`0x16`) as its first byte, ALPN is `tds/8.0`, and all TDS (including PreLogin) is inside TLS.
 
 ## Keeping This File Up to Date
 

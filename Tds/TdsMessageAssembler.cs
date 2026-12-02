@@ -9,8 +9,12 @@ namespace TDSAnalyzer.Tds;
 /// </summary>
 public sealed class TdsMessageAssembler
 {
+    // Bulk loads can be arbitrarily large; past this size only the byte count is logged.
+    private const int MaxBulkLoadDecodeBytes = 4 * 1024 * 1024;
+
     private byte _currentType;
     private readonly MemoryStream _payloadBuffer = new();
+    private long _messageBytes;
     private bool _assembling;
 
     /// <summary>
@@ -20,19 +24,24 @@ public sealed class TdsMessageAssembler
     public IEnumerable<string> ProcessPacket(TdsPacketHeader header, byte[] buffer, int payloadOffset, int payloadLength)
     {
         // Assemble multi-packet messages: Tabular Result (token stream),
-        // RPC Request, and SQL Batch can all span multiple TDS packets.
+        // RPC Request, SQL Batch, and Bulk Load can all span multiple TDS packets.
         if (header.Type == (byte)TdsPacketType.TabularResult
             || header.Type == (byte)TdsPacketType.RpcRequest
-            || header.Type == (byte)TdsPacketType.SqlBatch)
+            || header.Type == (byte)TdsPacketType.SqlBatch
+            || header.Type == (byte)TdsPacketType.BulkLoad)
         {
             if (!_assembling || _currentType != header.Type)
             {
                 _payloadBuffer.SetLength(0);
+                _messageBytes = 0;
                 _currentType = header.Type;
                 _assembling = true;
             }
 
-            if (payloadLength > 0)
+            _messageBytes += payloadLength;
+            if (header.Type == (byte)TdsPacketType.BulkLoad && _messageBytes > MaxBulkLoadDecodeBytes)
+                _payloadBuffer.SetLength(0); // too large to decode: keep only the running byte count
+            else if (payloadLength > 0)
                 _payloadBuffer.Write(buffer, payloadOffset, payloadLength);
 
             if (header.IsEndOfMessage)
@@ -40,6 +49,9 @@ public sealed class TdsMessageAssembler
                 _assembling = false;
                 byte[] fullPayload = _payloadBuffer.ToArray();
                 _payloadBuffer.SetLength(0);
+
+                if (header.Type == (byte)TdsPacketType.BulkLoad)
+                    return ParseBulkLoad(fullPayload, _messageBytes);
 
                 if (header.Type == (byte)TdsPacketType.TabularResult)
                 {
@@ -82,6 +94,26 @@ public sealed class TdsMessageAssembler
     }
 
     /// <summary>
+    /// Parses a Bulk Load message (packet type 0x07): COLMETADATA + ROW/NBCROW + DONE,
+    /// the same token stream a server sends for a result set. Messages over
+    /// <see cref="MaxBulkLoadDecodeBytes"/> are not buffered, so only their size is reported.
+    /// </summary>
+    private static IEnumerable<string> ParseBulkLoad(byte[] payload, long totalBytes)
+    {
+        yield return $"  Bulk Load payload: {totalBytes} bytes";
+
+        if (payload.Length == 0)
+        {
+            if (totalBytes > 0)
+                yield return $"  (larger than {MaxBulkLoadDecodeBytes} bytes — rows not decoded)";
+            yield break;
+        }
+
+        foreach (string line in TdsTokenParser.ParseTabularResult(payload, 0, payload.Length))
+            yield return line;
+    }
+
+    /// <summary>
     /// Parses a non-Tabular-Result packet payload.
     /// </summary>
     private static IEnumerable<string> ParseSinglePacket(TdsPacketHeader header, byte[] buffer, int offset, int length)
@@ -107,9 +139,6 @@ public sealed class TdsMessageAssembler
 
         if (header.Type == (byte)TdsPacketType.Attention)
             yield return "  Attention signal (cancel request)";
-
-        if (header.Type == (byte)TdsPacketType.BulkLoad)
-            yield return $"  Bulk Load payload: {length} bytes";
 
         if (header.Type == (byte)TdsPacketType.TransactionManagerRequest)
             yield return $"  Transaction Manager Request payload: {length} bytes";

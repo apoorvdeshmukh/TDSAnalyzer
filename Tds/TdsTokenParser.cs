@@ -356,8 +356,9 @@ public static class TdsTokenParser
                 // ── RETURNVALUE (no length prefix — walk MS-TDS §2.2.7.18) ──
                 // Shape: ParamOrdinal(2) + ParamName(B_VARCHAR) + Status(1) +
                 //        UserType(4 in TDS 7.2+) + Flags(2) + TYPE_INFO + Value
-                // We decode the header fields (ordinal/name/status), then bail out
-                // because reading TYPE_INFO+VALUE requires the full RPC value reader.
+                // TYPE_INFO + Value use the same encoding as an RPC parameter, so the
+                // shared typed-value reader decodes them. If its type is unsupported we
+                // can't find the next token boundary and must stop the stream.
                 case TdsTokenType.ReturnValue:
                 {
                     if (pos + 2 > end) { yield return $"  Token: {tokenName} (0x{token:X2}) [truncated]"; yield break; }
@@ -387,9 +388,22 @@ public static class TdsTokenParser
                     string displayName = string.IsNullOrEmpty(paramName)
                         ? "(unnamed)"
                         : (paramName.StartsWith('@') ? paramName : $"@{paramName}");
-                    yield return $"  Token: {tokenName} (0x{token:X2}) | Ordinal: {paramOrdinal} | Name: {displayName} | Status: {statusDesc} — value not decoded, stopping stream";
-                    // TODO: decode UserType(4) + Flags(2) + TYPE_INFO + Value to continue parsing
-                    yield break;
+
+                    // Skip UserType(4) + Flags(2), then read TYPE_INFO + value on a local
+                    // cursor so a failed read leaves `pos` untouched.
+                    int valuePos = pos + 6;
+                    RpcParam? returned = valuePos < end
+                        ? TryReadTypedValue(payload, ref valuePos, end, displayName, rvStatus == 0x01, isDefault: false)
+                        : null;
+                    if (returned is null)
+                    {
+                        yield return $"  Token: {tokenName} (0x{token:X2}) | Ordinal: {paramOrdinal} | Name: {displayName} | Status: {statusDesc} — value not decoded, stopping stream";
+                        yield break;
+                    }
+
+                    pos = valuePos;
+                    yield return $"  Token: {tokenName} (0x{token:X2}) | Ordinal: {paramOrdinal} | Name: {displayName} | Status: {statusDesc} | Type: {returned.TypeName} | Value: {returned.DisplayValue}";
+                    break;
                 }
 
                 // ── ORDER (variable-length) ─────────────────────────────────
@@ -516,7 +530,8 @@ public static class TdsTokenParser
                         currentColumns = columns;
 
                         var colDescs = columns.Select(c =>
-                            c.Precision > 0 ? $"{c.Name} (0x{c.TypeByte:X2} {c.TypeName}({c.Precision},{c.Scale}))"
+                            c.TypeByte == 0xF5 ? $"{c.Name} (0x{c.TypeByte:X2} {c.TypeName})"
+                            : c.Precision > 0 ? $"{c.Name} (0x{c.TypeByte:X2} {c.TypeName}({c.Precision},{c.Scale}))"
                             : c.MaxLength > 0 && c.MaxLength != 0xFFFF ? $"{c.Name} (0x{c.TypeByte:X2} {c.TypeName}({c.MaxLength}))"
                             : (c.MaxLength == 0xFFFF || c.MaxLength == -1) && c.TypeByte != 0xF4 ? $"{c.Name} (0x{c.TypeByte:X2} {c.TypeName}(max))"
                             : $"{c.Name} (0x{c.TypeByte:X2} {c.TypeName})");
@@ -751,6 +766,33 @@ public static class TdsTokenParser
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Extracts the ENCRYPTION option value (token 0x01) from a PreLogin option list.
+    /// Returns false if the payload is not an option list or has no ENCRYPTION option.
+    /// </summary>
+    public static bool TryGetPreLoginEncryption(byte[] payload, int offset, int length, out byte value)
+    {
+        value = 0;
+        int end = offset + length;
+        int pos = offset;
+        while (pos < end)
+        {
+            byte optionType = payload[pos];
+            if (optionType == 0xFF || optionType > 0x07 || pos + 5 > end)
+                return false;
+
+            ushort dataOffset = (ushort)((payload[pos + 1] << 8) | payload[pos + 2]);
+            ushort dataLength = (ushort)((payload[pos + 3] << 8) | payload[pos + 4]);
+            if (optionType == 0x01 && dataLength >= 1 && dataOffset + dataLength <= length)
+            {
+                value = payload[offset + dataOffset];
+                return true;
+            }
+            pos += 5;
+        }
+        return false;
     }
 
     /// <summary>
@@ -1262,6 +1304,17 @@ public static class TdsTokenParser
         bool isOutput = (statusFlags & 0x01) != 0;
         bool isDefault = (statusFlags & 0x02) != 0;
 
+        return TryReadTypedValue(buffer, ref pos, end, name, isOutput, isDefault);
+    }
+
+    /// <summary>
+    /// Reads TYPE_INFO + value, the encoding shared by RPC parameters and RETURNVALUE tokens,
+    /// and labels the result with the given name and flags.
+    /// Returns null when the buffer is exhausted or a type is unrecognized; <paramref name="pos"/>
+    /// is then left partially advanced.
+    /// </summary>
+    private static RpcParam? TryReadTypedValue(byte[] buffer, ref int pos, int end, string name, bool isOutput, bool isDefault)
+    {
         // ── TYPE_INFO + value ───────────────────────────────────────
         if (pos >= end) return null;
         byte typeId = buffer[pos]; pos++;
@@ -1413,13 +1466,15 @@ public static class TdsTokenParser
                 return new RpcParam(name, typeName, display, strVal, null, isOutput, isDefault);
             }
 
-            // ── BIGVARBINARYTYPE (0xAF) ──
-            case 0xAF:
+            // ── BIGVARBINARYTYPE (0xA5) / BIGBINARYTYPE (0xAD) ──
+            // TYPE_INFO: 2-byte maxLen, no collation. Value: 2-byte length (0xFFFF = NULL), or PLP for varbinary(max).
+            case 0xA5: case 0xAD:
             {
                 if (pos + 2 > end) return null;
                 ushort maxLen = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
                 pos += 2;
-                string typeName = maxLen == 0xFFFF ? "varbinary(max)" : $"varbinary({maxLen})";
+                string typeName = typeId == 0xAD ? $"binary({maxLen})"
+                    : maxLen == 0xFFFF ? "varbinary(max)" : $"varbinary({maxLen})";
                 var (bytes, byteCount) = ReadVarBinaryValue(buffer, ref pos, end, maxLen);
                 string display = bytes is null
                     ? "NULL"
@@ -1546,8 +1601,8 @@ public static class TdsTokenParser
                 return new RpcParam(name, typeName, display, strVal, null, isOutput, isDefault);
             }
 
-            // ── BIGCHARTYPE (0xAD) — fixed-width ANSI ──
-            case 0xAD:
+            // ── BIGCHARTYPE (0xAF) — fixed-width ANSI; TYPE_INFO: 2-byte maxLen + 5-byte collation ──
+            case 0xAF:
             {
                 if (pos + 7 > end) return null;
                 ushort maxLen = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
@@ -1559,7 +1614,7 @@ public static class TdsTokenParser
             }
 
             // ── VECTORTYPE (0xF5) — SQL Server vector type ──
-            // TYPE_INFO: 2-byte maxLen + 1 byte properties
+            // TYPE_INFO: 2-byte maxLen (bytes: 8 + dimensions × elementSize, NOT dimensions) + 1 byte element type
             // Value: 2-byte actualLen + data
             // Vector header (8 bytes): magic(0xA9) + version(0x01) + dimensions(2 LE) + elementType(1) + reserved(3)
             // Followed by dimensions × elementSize raw bytes
@@ -1568,48 +1623,32 @@ public static class TdsTokenParser
                 if (pos + 3 > end) return null;
                 ushort maxLen = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
                 pos += 2;
-                byte vectorProps = buffer[pos]; pos++; // properties byte
+                byte vectorElementType = buffer[pos]; pos++;
                 // Value: 2-byte actual length + data
                 if (pos + 2 > end) return null;
                 ushort actualLen = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
                 pos += 2;
+                string declaredType = TdsColumnParser.FormatVectorType(maxLen, vectorElementType);
                 if (actualLen == 0xFFFF)
-                {
-                    string nullTypeName = $"vector({maxLen})";
-                    return new RpcParam(name, nullTypeName, "NULL", null, null, isOutput, isDefault);
-                }
+                    return new RpcParam(name, declaredType, "NULL", null, null, isOutput, isDefault);
                 if (pos + actualLen > end) return null;
                 string display;
-                string typeName;
+                string typeName = declaredType;
                 if (actualLen >= 8 && buffer[pos] == 0xA9) // validate magic number
                 {
                     ushort dimensions = (ushort)(buffer[pos + 2] | (buffer[pos + 3] << 8));
-                    byte elementType = buffer[pos + 4];
-                    typeName = $"vector({dimensions})";
-                    int headerSize = 8;
-                    int dataBytes = actualLen - headerSize;
-                    if (elementType == 0x00 && dataBytes == dimensions * 4) // float32
-                    {
-                        var values = new float[dimensions];
-                        for (int i = 0; i < dimensions; i++)
-                            values[i] = BitConverter.ToSingle(buffer, pos + headerSize + i * 4);
-                        display = $"[{string.Join(", ", values.Select(v => v.ToString("G")))}]";
-                    }
-                    else
-                    {
-                        display = FormatHex(buffer, pos + headerSize, dataBytes, 64);
-                    }
+                    typeName = buffer[pos + 4] == 0x01 ? $"vector({dimensions}, float16)" : $"vector({dimensions})";
+                    display = TdsColumnParser.DecodeVectorValue(buffer, pos, actualLen);
                 }
                 else
                 {
-                    typeName = $"vector({maxLen})";
                     display = FormatHex(buffer, pos, actualLen, 64);
                 }
                 pos += actualLen;
                 return new RpcParam(name, typeName, display, null, null, isOutput, isDefault);
             }
 
-            // ── BINARYTYPE (0xAD) / IMAGE (0x22) / TEXT (0x23) / NTEXT (0x63) — legacy LOB types ──
+            // ── IMAGE (0x22) / TEXT (0x23) / NTEXT (0x63) — legacy LOB types ──
             case 0x22: case 0x23: case 0x63:
             {
                 // These have complex TEXT_PTR structures; skip as opaque

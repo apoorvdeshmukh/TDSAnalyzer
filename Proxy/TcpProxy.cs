@@ -1,5 +1,8 @@
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using TDSAnalyzer.Tds;
 
 namespace TDSAnalyzer.Proxy;
@@ -25,6 +28,25 @@ public sealed class ProxyOptions
     public bool HexDump { get; init; }
     public string? DumpFile { get; init; }
     public string? LogFile { get; init; }
+
+    /// <summary>Terminate TLS from the client and open a separate TLS session to SQL Server.</summary>
+    public bool TlsIntercept { get; init; }
+
+    /// <summary>PKCS#12 or PEM certificate presented to clients; a self-signed certificate is generated when null.</summary>
+    public string? TlsCertFile { get; init; }
+
+    /// <summary>PEM private key for a PEM <see cref="TlsCertFile"/> (optional when the key is in the same file).</summary>
+    public string? TlsKeyFile { get; init; }
+    public string? TlsCertPassword { get; init; }
+
+    /// <summary>Where to write the proxy certificate (.pfx/.p12 = with private key, otherwise public PEM).</summary>
+    public string? TlsExportCertFile { get; init; }
+
+    /// <summary>SQL Server public certificate to pin; any server certificate is accepted when no pin is given.</summary>
+    public string? ServerCertFile { get; init; }
+
+    /// <summary>SHA-256 hash of the SQL Server certificate to pin (hex), as an alternative to <see cref="ServerCertFile"/>.</summary>
+    public string? ServerCertSha256 { get; init; }
 }
 
 /// <summary>
@@ -169,10 +191,36 @@ sealed class ConnectionLogger : IDisposable
 /// </summary>
 public sealed class TdsProxy
 {
+    private static readonly SslApplicationProtocol Tds80Alpn = new("tds/8.0");
+
     private readonly ProxyOptions _options;
     private TcpListener? _listener;
     private readonly CancellationToken _cancellationToken;
     private int _connectionCounter;
+    private X509Certificate2? _proxyCert;
+    private byte[]? _pinnedServerSha256;
+
+    /// <summary>Per-connection state shared by every forwarding phase.</summary>
+    private sealed record ConnectionContext(string ConnTag, FileStream? DumpStream, SemaphoreSlim? DumpLock, ConnectionLogger Log);
+
+    /// <summary>Per-direction parsing state; survives switches between raw and TLS streams.</summary>
+    private sealed class DirectionState
+    {
+        public readonly byte[] ReadBuffer = new byte[65536];
+        public readonly byte[] ReassemblyBuffer = new byte[262144]; // 256 KB for TDS packet reassembly
+        public int ReassemblyLen;
+        public readonly TdsMessageAssembler Assembler = new();
+
+        // Tracks TDS packet boundaries of bytes written to a TLS stream (see WritePacketAlignedAsync).
+        public int WritePacketPos;
+        public int WritePacketLen;
+        public bool WriteUnframed;
+    }
+
+    /// <summary>Called per complete TDS packet; return true to stop forwarding after the current read.</summary>
+    private delegate bool PacketObserver(TdsPacketHeader header, byte[] buffer, int payloadOffset, int payloadLength);
+
+    private enum EncryptionMode { None, LoginOnly, Full }
 
     public TdsProxy(ProxyOptions options, CancellationToken cancellationToken)
     {
@@ -186,6 +234,35 @@ public sealed class TdsProxy
             Console.WriteLine($"[INFO] Per-connection dump files will be written to: {_options.DumpFile} (e.g. capture_001.tdscap)");
         if (_options.LogFile is not null)
             Console.WriteLine($"[INFO] Per-connection log files will be written to: {_options.LogFile} (e.g. capture_001.txt)");
+
+        if (_options.TlsIntercept)
+        {
+            _proxyCert = TlsSupport.LoadOrCreateProxyCertificate(_options.TlsCertFile, _options.TlsKeyFile, _options.TlsCertPassword, _options.ServerHost, out bool generated);
+            Console.WriteLine($"[INFO] TLS interception enabled. Client-facing certificate: {(generated ? "generated self-signed" : _options.TlsCertFile)} ({_proxyCert.Subject}, SHA-256 {TlsSupport.Sha256Thumbprint(_proxyCert)})");
+            if (_options.TlsExportCertFile is not null)
+            {
+                TlsSupport.ExportProxyCertificate(_proxyCert, _options.TlsExportCertFile, _options.TlsCertPassword);
+                Console.WriteLine($"[INFO] Proxy certificate written to {_options.TlsExportCertFile}");
+            }
+            if (_options.ServerCertFile is not null)
+            {
+                using var pinnedCert = TlsSupport.LoadServerCertificate(_options.ServerCertFile);
+                _pinnedServerSha256 = TlsSupport.Sha256Hash(pinnedCert);
+                Console.WriteLine($"[INFO] Pinning SQL Server certificate: {pinnedCert.Subject} (SHA-256 {Convert.ToHexString(_pinnedServerSha256)})");
+            }
+            else if (_options.ServerCertSha256 is not null)
+            {
+                if (!TlsSupport.TryParseSha256(_options.ServerCertSha256, out byte[] pin))
+                    throw new InvalidOperationException("--server-cert-sha256 must be 64 hex digits (separators ':', '-' and spaces are allowed).");
+                _pinnedServerSha256 = pin;
+                Console.WriteLine($"[INFO] Pinning SQL Server certificate by SHA-256 {Convert.ToHexString(pin)}");
+            }
+            else
+            {
+                Console.WriteLine("[WARN] No --server-cert or --server-cert-sha256 given: any SQL Server certificate will be accepted.");
+            }
+            Console.WriteLine("[WARN] Logs and dump files will contain decrypted traffic, including credentials in Login7 packets.");
+        }
 
         _listener = new TcpListener(IPAddress.Any, _options.ListenPort);
         _listener.Start();
@@ -216,6 +293,7 @@ public sealed class TdsProxy
         finally
         {
             _listener.Stop();
+            _proxyCert?.Dispose();
             Console.WriteLine("[INFO] Proxy stopped.");
         }
     }
@@ -253,11 +331,14 @@ public sealed class TdsProxy
             using NetworkStream clientStream = clientTcp.GetStream();
             using NetworkStream serverStream = serverTcp.GetStream();
 
-            // Run both forwarding directions concurrently
-            Task clientToServer = ForwardPassthroughAsync(clientStream, serverStream, PacketDirection.ClientToServer, connTag, dumpStream, dumpLock, log);
-            Task serverToClient = ForwardPassthroughAsync(serverStream, clientStream, PacketDirection.ServerToClient, connTag, dumpStream, dumpLock, log);
+            var ctx = new ConnectionContext(connTag, dumpStream, dumpLock, log);
+            var clientToServerState = new DirectionState();
+            var serverToClientState = new DirectionState();
 
-            await Task.WhenAny(clientToServer, serverToClient);
+            if (_options.TlsIntercept)
+                await RunTlsInterceptAsync(clientTcp, clientStream, serverStream, ctx, clientToServerState, serverToClientState);
+            else
+                await RunBidirectionalAsync(clientStream, serverStream, ctx, clientToServerState, serverToClientState);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -286,6 +367,207 @@ public sealed class TdsProxy
         return Path.Combine(dir, $"{name}_{connId:D3}{ext}");
     }
 
+    private async Task RunBidirectionalAsync(Stream clientSide, Stream serverSide, ConnectionContext ctx, DirectionState clientToServerState, DirectionState serverToClientState)
+    {
+        // Run both forwarding directions concurrently
+        Task clientToServer = ForwardAsync(clientSide, serverSide, PacketDirection.ClientToServer, ctx, clientToServerState, null);
+        Task serverToClient = ForwardAsync(serverSide, clientSide, PacketDirection.ServerToClient, ctx, serverToClientState, null);
+
+        Task finished = await Task.WhenAny(clientToServer, serverToClient);
+        if (finished.IsFaulted)
+            ctx.Log.WriteLine($"[{Timestamp()}] [{ctx.ConnTag}] Forwarding error: {finished.Exception?.GetBaseException()}");
+    }
+
+    private static void LogTls(ConnectionContext ctx, string message) =>
+        ctx.Log.WriteLine($"[{Timestamp()}] [{ctx.ConnTag}] [TLS] {message}");
+
+    private static void DisposeQuietly(IDisposable? disposable)
+    {
+        try { disposable?.Dispose(); }
+        catch { /* best effort during teardown */ }
+    }
+
+    /// <summary>
+    /// TLS interception. The proxy terminates the client's TLS session with its own certificate
+    /// and opens a separate TLS session to SQL Server, so everything between the two is
+    /// plaintext TDS that the normal forwarding/parsing/dump path can see.
+    ///
+    /// TDS 7.x: PreLogin is exchanged in the clear, then the TLS handshake runs inside TDS
+    /// packets (<see cref="TdsHandshakeStream"/>). The server's PreLogin ENCRYPTION option
+    /// decides what follows: ON/REQ = every packet is TLS-protected, OFF = only the Login7
+    /// packet is, NOT_SUP = no TLS at all.
+    /// TDS 8.0 (Encrypt=Strict): the client opens with a raw TLS ClientHello.
+    /// </summary>
+    private async Task RunTlsInterceptAsync(TcpClient clientTcp, NetworkStream clientStream, NetworkStream serverStream, ConnectionContext ctx, DirectionState c2s, DirectionState s2c)
+    {
+        byte[] first = new byte[1];
+        int peeked = await clientTcp.Client.ReceiveAsync(first, SocketFlags.Peek, _cancellationToken);
+        if (peeked == 0)
+            return;
+
+        if (first[0] == 0x16)
+        {
+            LogTls(ctx, "Client opened with a TLS ClientHello (TDS 8.0 / Encrypt=Strict)");
+            var strict = await TryEstablishTlsAsync(clientStream, serverStream, ctx, SslProtocols.None, useAlpn: true);
+            if (strict is null)
+                return;
+            try { await RunBidirectionalAsync(strict.Value.Client, strict.Value.Server, ctx, c2s, s2c); }
+            finally { DisposeQuietly(strict.Value.Client); DisposeQuietly(strict.Value.Server); }
+            return;
+        }
+
+        if (first[0] != 0x12)
+        {
+            LogTls(ctx, $"First client byte is 0x{first[0]:X2}, not a PreLogin packet; forwarding without TLS interception");
+            await RunBidirectionalAsync(clientStream, serverStream, ctx, c2s, s2c);
+            return;
+        }
+
+        // Phase A: PreLogin request and response travel in the clear and are logged normally.
+        bool haveEncryption = false;
+        byte encryption = 0;
+        byte serverPreLoginType = 0x04;
+
+        if (!await ForwardAsync(clientStream, serverStream, PacketDirection.ClientToServer, ctx, c2s,
+                (h, _, _, _) => h.Type == 0x12 && h.IsEndOfMessage))
+            return;
+
+        if (!await ForwardAsync(serverStream, clientStream, PacketDirection.ServerToClient, ctx, s2c,
+                (h, buf, off, len) =>
+                {
+                    if (!haveEncryption && TdsTokenParser.TryGetPreLoginEncryption(buf, off, len, out encryption))
+                    {
+                        haveEncryption = true;
+                        serverPreLoginType = h.Type;
+                    }
+                    return h.IsEndOfMessage;
+                }))
+            return;
+
+        EncryptionMode mode = !haveEncryption
+            ? EncryptionMode.None
+            : (encryption & 0x03) switch { 1 or 3 => EncryptionMode.Full, 0 => EncryptionMode.LoginOnly, _ => EncryptionMode.None };
+
+        if (mode == EncryptionMode.None)
+        {
+            LogTls(ctx, "Server did not negotiate TLS in PreLogin (ENCRYPT_NOT_SUP); forwarding plaintext");
+            await RunBidirectionalAsync(clientStream, serverStream, ctx, c2s, s2c);
+            return;
+        }
+
+        LogTls(ctx, $"Server PreLogin ENCRYPTION = 0x{encryption:X2}: " +
+            (mode == EncryptionMode.Full ? "TLS protects the whole session" : "TLS protects only the Login7 packet, the rest is plaintext"));
+
+        // Phase B: TLS handshakes, wrapped in TDS packets. The server leg goes first.
+        var serverWrap = new TdsHandshakeStream(serverStream, 0x12);
+        var clientWrap = new TdsHandshakeStream(clientStream, serverPreLoginType);
+        var session = await TryEstablishTlsAsync(clientWrap, serverWrap, ctx, SslProtocols.Tls12, useAlpn: false);
+        if (session is null)
+            return;
+        SslStream clientTls = session.Value.Client;
+        SslStream serverTls = session.Value.Server;
+        serverWrap.FinishHandshake();
+        clientWrap.FinishHandshake();
+
+        // Phase C: decrypted forwarding.
+        try
+        {
+            if (mode == EncryptionMode.Full)
+            {
+                await RunBidirectionalAsync(clientTls, serverTls, ctx, c2s, s2c);
+                return;
+            }
+
+            bool loginForwarded = await ForwardAsync(clientTls, serverTls, PacketDirection.ClientToServer, ctx, c2s,
+                (h, _, _, _) => h.Type == 0x10 && h.IsEndOfMessage);
+
+            // Drop the TLS layers without letting a close_notify reach the now-plaintext sockets.
+            clientWrap.Abandon();
+            serverWrap.Abandon();
+            DisposeQuietly(clientTls);
+            DisposeQuietly(serverTls);
+            if (!loginForwarded)
+                return;
+
+            LogTls(ctx, "Login7 forwarded; encryption ends after login, continuing in plaintext");
+            await RunBidirectionalAsync(clientStream, serverStream, ctx, c2s, s2c);
+        }
+        finally
+        {
+            clientWrap.Abandon();
+            serverWrap.Abandon();
+            DisposeQuietly(clientTls);
+            DisposeQuietly(serverTls);
+        }
+    }
+
+    /// <summary>
+    /// Completes the SQL Server leg (proxy as TLS client) and then the client leg (proxy as
+    /// TLS server). Returns null after logging when either handshake fails.
+    /// </summary>
+    private async Task<(SslStream Client, SslStream Server)?> TryEstablishTlsAsync(Stream clientTransport, Stream serverTransport, ConnectionContext ctx, SslProtocols protocols, bool useAlpn)
+    {
+        SslStream? serverTls = null;
+        SslStream? clientTls = null;
+        // SslStream disposes the certificate after validation, so keep only strings.
+        string? serverCertDescription = null;
+        bool pinMismatch = false;
+        try
+        {
+            serverTls = new SslStream(serverTransport, leaveInnerStreamOpen: true);
+            await serverTls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = _options.ServerHost,
+                EnabledSslProtocols = protocols,
+                CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+                ApplicationProtocols = useAlpn ? new List<SslApplicationProtocol> { Tds80Alpn } : null,
+                RemoteCertificateValidationCallback = (_, cert, _, _) =>
+                {
+                    if (cert is null)
+                        return false;
+                    serverCertDescription = $"{cert.Subject} (SHA-256 {TlsSupport.Sha256Thumbprint(cert)})";
+                    pinMismatch = _pinnedServerSha256 is not null && !TlsSupport.MatchesPinned(cert, _pinnedServerSha256);
+                    return !pinMismatch;
+                }
+            }, _cancellationToken);
+
+            LogTls(ctx, $"SQL Server leg: {serverTls.SslProtocol} {serverTls.NegotiatedCipherSuite}; server certificate {serverCertDescription}, " +
+                (_pinnedServerSha256 is null ? "not pinned" : "matches pinned certificate"));
+
+            clientTls = new SslStream(clientTransport, leaveInnerStreamOpen: true);
+            await clientTls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+            {
+                ServerCertificate = _proxyCert,
+                EnabledSslProtocols = protocols,
+                ClientCertificateRequired = false,
+                CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+                ApplicationProtocols = useAlpn ? new List<SslApplicationProtocol> { Tds80Alpn } : null
+            }, _cancellationToken);
+
+            LogTls(ctx, $"Client leg: {clientTls.SslProtocol} {clientTls.NegotiatedCipherSuite}; presented proxy certificate {_proxyCert!.Subject} (SHA-256 {TlsSupport.Sha256Thumbprint(_proxyCert)})");
+            return (clientTls, serverTls);
+        }
+        catch (Exception ex) when (ex is AuthenticationException or IOException or SocketException)
+        {
+            DisposeQuietly(clientTls);
+            DisposeQuietly(serverTls);
+
+            string detail = ex.InnerException is null ? ex.Message : $"{ex.Message} ({ex.InnerException.Message})";
+            if (clientTls is null)
+            {
+                LogTls(ctx, $"SQL Server leg failed: {detail}");
+                if (pinMismatch)
+                    LogTls(ctx, $"Server presented certificate {serverCertDescription} which does not match the pinned SQL Server certificate (--server-cert / --server-cert-sha256); closing connection");
+            }
+            else
+            {
+                LogTls(ctx, $"Client leg failed: {detail}");
+                LogTls(ctx, "Hint: the client may have rejected the proxy certificate. Connect with TrustServerCertificate=true, or pass --tls-cert with a certificate the client trusts.");
+            }
+            return null;
+        }
+    }
+
     /// <summary>
     /// Pure-proxy forwarding: reads raw chunks from <paramref name="source"/>, writes them
     /// immediately to <paramref name="destination"/>, and performs best-effort TDS packet
@@ -295,13 +577,19 @@ public sealed class TdsProxy
     /// the instant bytes arrive. The arrival timestamp is captured at the same moment
     /// and threaded through both the human-readable log and the binary <c>.tdscap</c>
     /// dump so both reflect true byte-arrival order, not log-write order.
+    ///
+    /// The streams are plaintext TDS: raw sockets, or SslStreams when TLS is intercepted
+    /// (so logs and dumps always hold decrypted TDS). When <paramref name="observer"/>
+    /// returns true the loop ends after the current chunk and the method returns true;
+    /// it returns false when the connection ends or is cancelled. Parsing state lives
+    /// in <paramref name="state"/> so a later call can continue the same stream.
     /// </summary>
-    private async Task ForwardPassthroughAsync(NetworkStream source, NetworkStream destination, PacketDirection direction, string connTag, FileStream? dumpStream, SemaphoreSlim? dumpLock, ConnectionLogger log)
+    private async Task<bool> ForwardAsync(Stream source, Stream destination, PacketDirection direction, ConnectionContext ctx, DirectionState state, PacketObserver? observer)
     {
-        byte[] readBuffer = new byte[65536];
-        byte[] reassemblyBuffer = new byte[262144]; // 256 KB for TDS packet reassembly
-        int reassemblyLen = 0;
-        var assembler = new TdsMessageAssembler();
+        byte[] readBuffer = state.ReadBuffer;
+        FileStream? dumpStream = ctx.DumpStream;
+        SemaphoreSlim? dumpLock = ctx.DumpLock;
+        ConnectionLogger log = ctx.Log;
 
         try
         {
@@ -318,7 +606,10 @@ public sealed class TdsProxy
                 int sequence = log.NextSequence();
 
                 // Forward immediately — zero processing delay
-                await destination.WriteAsync(readBuffer.AsMemory(0, bytesRead), _cancellationToken);
+                if (destination is SslStream)
+                    await WritePacketAlignedAsync(destination, state, readBuffer.AsMemory(0, bytesRead), _cancellationToken);
+                else
+                    await destination.WriteAsync(readBuffer.AsMemory(0, bytesRead), _cancellationToken);
                 await destination.FlushAsync(_cancellationToken);
 
                 // Dump raw chunk to file if requested (uses arrival timestamp)
@@ -333,26 +624,90 @@ public sealed class TdsProxy
                 // Always enqueue (even when empty) so the sequence advances
                 // and never blocks the other direction.
                 var blockLines = new List<string>(8);
-                reassemblyLen = AccumulateAndParseTds(readBuffer, bytesRead, reassemblyBuffer, reassemblyLen, direction, connTag, assembler, arrivalTime, blockLines);
+                bool stop = AccumulateAndParseTds(state, bytesRead, direction, ctx.ConnTag, arrivalTime, blockLines, observer);
                 log.WriteOrdered(sequence, blockLines);
+                if (stop)
+                    return true;
             }
         }
-        catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
+        catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException or ObjectDisposedException)
         {
             // Normal on connection close or cancellation
         }
+        return false;
     }
 
     /// <summary>
-    /// Appends raw bytes to <paramref name="reassemblyBuffer"/>, then extracts any
-    /// complete TDS packets found and appends their human-readable log lines to
-    /// <paramref name="output"/>. Returns the number of leftover bytes still in the
-    /// reassembly buffer (partial packet waiting for more data). All header lines
-    /// use <paramref name="arrivalTime"/> so timestamps reflect when bytes arrived
-    /// at the proxy, not when the parser happened to flush them.
+    /// Writes <paramref name="chunk"/> to a TLS stream with one <c>Write</c> (one TLS record) per
+    /// TDS packet. SslStream coalesces several received records into a single read, and clients
+    /// such as SNI reject a TLS record that holds more than one TDS packet, whereas SQL Server
+    /// always emits one packet per record. A chunk ending mid-packet is written as-is and the
+    /// remainder follows with the next chunk. Malformed headers disable alignment.
     /// </summary>
-    private int AccumulateAndParseTds(byte[] data, int dataLength, byte[] reassemblyBuffer, int reassemblyLen, PacketDirection direction, string connTag, TdsMessageAssembler assembler, DateTime arrivalTime, List<string> output)
+    private static async Task WritePacketAlignedAsync(Stream destination, DirectionState state, ReadOnlyMemory<byte> chunk, CancellationToken ct)
     {
+        if (state.WriteUnframed)
+        {
+            await destination.WriteAsync(chunk, ct);
+            return;
+        }
+
+        int start = 0;
+        int pos = 0;
+        while (pos < chunk.Length)
+        {
+            if (state.WritePacketPos < 4)
+            {
+                byte b = chunk.Span[pos];
+                if (state.WritePacketPos == 2)
+                    state.WritePacketLen = b << 8;
+                else if (state.WritePacketPos == 3)
+                {
+                    state.WritePacketLen |= b;
+                    if (state.WritePacketLen < 8)
+                    {
+                        state.WriteUnframed = true;
+                        await destination.WriteAsync(chunk.Slice(start), ct);
+                        return;
+                    }
+                }
+                state.WritePacketPos++;
+                pos++;
+                continue;
+            }
+
+            int take = Math.Min(state.WritePacketLen - state.WritePacketPos, chunk.Length - pos);
+            pos += take;
+            state.WritePacketPos += take;
+            if (state.WritePacketPos >= state.WritePacketLen)
+            {
+                await destination.WriteAsync(chunk.Slice(start, pos - start), ct);
+                start = pos;
+                state.WritePacketPos = 0;
+            }
+        }
+
+        if (start < chunk.Length)
+            await destination.WriteAsync(chunk.Slice(start), ct);
+    }
+
+    /// <summary>
+    /// Appends the bytes just read (<c>state.ReadBuffer</c>) to the reassembly buffer, then
+    /// extracts any complete TDS packets found and appends their human-readable log lines to
+    /// <paramref name="output"/>. Leftover bytes (a partial packet waiting for more data) stay
+    /// in <c>state.ReassemblyBuffer</c> and <c>state.ReassemblyLen</c> is updated. All header
+    /// lines use <paramref name="arrivalTime"/> so timestamps reflect when bytes arrived
+    /// at the proxy, not when the parser happened to flush them. Returns true when
+    /// <paramref name="observer"/> asked to stop after this chunk.
+    /// </summary>
+    private bool AccumulateAndParseTds(DirectionState state, int dataLength, PacketDirection direction, string connTag, DateTime arrivalTime, List<string> output, PacketObserver? observer)
+    {
+        byte[] data = state.ReadBuffer;
+        byte[] reassemblyBuffer = state.ReassemblyBuffer;
+        int reassemblyLen = state.ReassemblyLen;
+        TdsMessageAssembler assembler = state.Assembler;
+        bool stop = false;
+
         // Append new data to the reassembly buffer
         if (reassemblyLen + dataLength > reassemblyBuffer.Length)
         {
@@ -371,7 +726,8 @@ public sealed class TdsProxy
             if (header is null)
             {
                 // Cannot parse header at all — reset
-                return 0;
+                state.ReassemblyLen = 0;
+                return stop;
             }
 
             // Validate the header looks like a legitimate TDS packet
@@ -383,7 +739,8 @@ public sealed class TdsProxy
                     output.Add($"[{Timestamp(arrivalTime)}] [{connTag}] {dirLabel} | TLS ApplicationData (encrypted Login7/SSPI) — {reassemblyLen - consumed} bytes");
                 else
                     output.Add($"[{Timestamp(arrivalTime)}] [{connTag}] {dirLabel} | [PARSE] Unrecognized data (type=0x{header.Type:X2}, len={header.Length}), skipping until resync");
-                return 0;
+                state.ReassemblyLen = 0;
+                return stop;
             }
 
             int totalLength = header.Length;
@@ -410,6 +767,12 @@ public sealed class TdsProxy
                 }
             }
 
+            if (observer is not null)
+            {
+                try { stop |= observer(header, reassemblyBuffer, consumed + TdsPacketHeader.HeaderSize, payloadLength); }
+                catch { /* an observer failure must never affect forwarding */ }
+            }
+
             consumed += totalLength;
         }
 
@@ -418,7 +781,8 @@ public sealed class TdsProxy
         if (consumed > 0 && remaining > 0)
             Buffer.BlockCopy(reassemblyBuffer, consumed, reassemblyBuffer, 0, remaining);
 
-        return remaining;
+        state.ReassemblyLen = remaining;
+        return stop;
     }
 
     private static bool IsKnownTdsType(byte type) =>

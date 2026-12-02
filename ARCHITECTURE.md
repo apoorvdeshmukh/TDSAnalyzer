@@ -22,7 +22,9 @@ A lightweight, zero-dependency TDS protocol inspection proxy for SQL Server. Sit
 TDSAnalyzer/
 ├── Program.cs                  # CLI entry point, argument parsing
 ├── Proxy/
-│   ├── TcpProxy.cs             # Core proxy engine, connection management
+│   ├── TcpProxy.cs             # Core proxy engine, connection management, TLS interception flow
+│   ├── TlsSupport.cs           # Proxy certificate generation/loading, SQL Server cert pinning
+│   ├── TdsHandshakeStream.cs   # Wraps TLS handshake records in TDS packets (TDS 7.x)
 │   ├── DumpReader.cs           # Offline .tdscap file reader
 │   └── PcapReader.cs           # Offline Wireshark .pcap / .pcapng reader + TCP reassembly
 ├── Tds/
@@ -51,6 +53,21 @@ Options:
                          on .pcap/.pcapng: combined file PLUS per-connection files
                          (capture_001.txt, capture_002.txt, ...) for each TDS
                          conversation. Output is also echoed to the console.
+  --tls                  Intercept TLS (proxy mode only)
+  --tls-cert <file>      Certificate presented to clients: PKCS#12 (.pfx/.p12) with
+                         private key, or PEM (key in the same file or via --tls-key)
+                         (default: generated self-signed certificate)
+  --tls-key <file>       PEM private key for a PEM --tls-cert
+  --tls-cert-password <password>
+                         Password for the --tls-cert PKCS#12 file, an encrypted PEM key
+                         or a .pfx/.p12 --tls-export-cert
+                         (or env var TDSANALYZER_TLS_CERT_PASSWORD)
+  --tls-export-cert <file>
+                         Write the proxy certificate: .pfx/.p12 = PKCS#12 with private
+                         key, otherwise public certificate as PEM
+  --server-cert <file>   SQL Server public certificate (DER or PEM) used to pin the server leg
+  --server-cert-sha256 <hex>
+                         Pin the SQL Server certificate by SHA-256 hash instead
   --read <filepath>      Read a capture file offline (.tdscap, .pcap, or .pcapng)
   --help, -h             Show help
 ```
@@ -92,6 +109,33 @@ The proxy forwards raw bytes immediately on `ReadAsync` with zero processing del
 3. Accumulate bytes in reassembly buffer
 4. Extract complete TDS packets from buffer → parse → log
 
+### TLS Interception (`--tls`)
+
+The proxy is a TLS man-in-the-middle: it terminates the client's TLS with its own certificate and opens a separate TLS session to SQL Server. Forwarding, parsing, logging and dumping then operate on decrypted TDS, so `.tdscap` files hold plaintext TDS and `--read` is unchanged.
+
+```
+Client ◄══TLS #1══► TdsProxy (decrypt / log / dump / re-encrypt) ◄══TLS #2══► SQL Server
+       proxy cert                                          server cert (pinned via --server-cert / --server-cert-sha256)
+```
+
+1. **PreLogin** is forwarded in plaintext; the server's `ENCRYPTION` value (`& 0x03`) selects the mode.
+2. **Handshake** — the SQL Server leg (proxy = TLS client) completes first, then the client leg (proxy = TLS server). In TDS 7.x the handshake records ride inside TDS packets, handled by `TdsHandshakeStream` (client→server type `0x12`, server→client mirrors the type the server used, `0x04`).
+3. **Forwarding** — decrypted bytes go through the normal `ForwardAsync` pipeline.
+
+| Server ENCRYPTION | Mode | Behaviour |
+|---|---|---|
+| `ON` (0x01) / `REQ` (0x03) | Full | TLS protects the whole session |
+| `OFF` (0x00) | Login-only | TLS ends after the Login7 packet; the rest continues in plaintext on the raw sockets |
+| `NOT_SUP` (0x02) / absent | None | Plaintext forwarding |
+| Client sends a TLS ClientHello first (`0x16`) | Strict (TDS 8.0) | TLS-first with ALPN `tds/8.0`, no TDS-wrapped handshake |
+
+- **Packet-aligned writes** — `SslStream` coalesces several received records into one read, and SNI-based clients reject a TLS record holding more than one TDS packet (SQL Server sends one packet per record). `WritePacketAlignedAsync` therefore writes one TDS packet per `Write` to any `SslStream` destination.
+- **Pinning** — `--server-cert` (DER or PEM file) or `--server-cert-sha256` (hex) pins the SQL Server certificate by SHA-256 hash of its DER bytes, compared in constant time inside the validation callback; the two flags are mutually exclusive. Without a pin any server certificate is accepted and its thumbprint is logged. The public certificate cannot decrypt traffic by itself.
+- **Client trust** — the client must trust the proxy certificate (`TrustServerCertificate=true` or a trusted `--tls-cert`). A client-side rejection is logged with a hint.
+- **Proxy certificate sources** (`TlsSupport.LoadOrCreateProxyCertificate`) — generated self-signed (default), PKCS#12 (`--tls-cert x.pfx`), or PEM (`--tls-cert` + `--tls-key`, or both in one file; encrypted PKCS#8 keys need `--tls-cert-password`). Password fallback: env var `TDSANALYZER_TLS_CERT_PASSWORD`. PEM and generated certificates are round-tripped through PKCS#12 (`WithUsableKey`) because Windows Schannel cannot use ephemeral keys for server authentication. `--tls-export-cert` writes the certificate (`.pfx`/`.p12` = PKCS#12 with key, otherwise public PEM), with owner-only permissions on Unix when a key is written. No Windows certificate-store option: all certificate inputs are files so behaviour is identical on Windows, Linux and macOS.
+- **Protocols** — TDS 7.x legs use TLS 1.2 only; strict mode uses the platform defaults with ALPN `tds/8.0`.
+- **Security** — logs and dumps contain decrypted traffic, including Login7 credentials.
+
 ## TDS Protocol Parsing
 
 ### Packet Types (0x01–0x12)
@@ -103,7 +147,7 @@ The proxy forwards raw bytes immediately on `ReadAsync` with zero processing del
 | 0x03 | RPC Request | C→S | Full RPC parsing: procedure name, SQL text, all parameters with types and values |
 | 0x04 | Tabular Result | S→C | Full token stream parsing |
 | 0x06 | Attention | C→S | Cancel signal |
-| 0x07 | Bulk Load | C→S | Size only |
+| 0x07 | Bulk Load | C→S | Reassembled across packets; COLMETADATA + ROW/NBCROW + DONE decoded as a result-set table (over 4 MB: size only) |
 | 0x0E | Transaction Manager | C→S | Size only |
 | 0x10 | Login7 | C→S | TDS version, app name, server, user, database, FeatureExt |
 | 0x11 | SSPI | C→S | Size only |
@@ -147,7 +191,7 @@ Tabular Result packets contain a token stream. The parser handles multi-packet m
 | FEATUREEXTACK | 0xAE | Feature extension acknowledgement |
 | ORDER | 0xA9 | Column ordering |
 | RETURNSTATUS | 0x79 | Stored procedure return value |
-| RETURNVALUE | 0xAC | Output parameter value |
+| RETURNVALUE | 0xAC | Output parameter / UDF return value — name, status, type and value, decoded by the same reader as RPC parameters |
 | SSPI | 0xED | SSPI authentication data |
 | FEDAUTHINFO | 0xEE | Federated auth info |
 | SESSIONSTATE | 0xE4 | Session state |
@@ -201,7 +245,7 @@ COLMETADATA + ROW tokens are accumulated and displayed as formatted ASCII tables
 | Date/Time | `DATE`, `TIME`, `DATETIME2`, `DATETIMEOFFSET` |
 | String (USHORT len) | `VARCHAR`, `NVARCHAR`, `CHAR`, `NCHAR` |
 | Binary (USHORT len) | `VARBINARY`, `BINARY` |
-| Vector | `VECTOR` (0xF5) — decoded as float arrays `[0.1, 0.2, ...]` |
+| Vector | `VECTOR` (0xF5) — float32 and float16 elements decoded as arrays `[0.1, 0.2, ...]`; typed `vector(N)` / `vector(N, float16)` (N = dimensions, derived from the byte length in TYPE_INFO) |
 | JSON | `JSON` (0xF4) — PLP-encoded UTF-8, displayed as raw JSON string |
 | Large/PLP | `TEXT`, `NTEXT`, `IMAGE`, `XML`, `UDT`, `SQL_VARIANT` |
 
@@ -239,7 +283,7 @@ Files can be read offline with `--read capture_001.tdscap`.
 
 3. **Parse-on-the-side** — Forwarding is never delayed by parsing. The reassembly buffer operates independently.
 
-4. **Graceful TLS handling** — After TLS negotiation, Login7 is encrypted. The proxy detects TLS ApplicationData (`0x17`) and logs it clearly rather than showing parse errors.
+4. **Graceful TLS handling** — Without `--tls`, TLS is passed through untouched: the proxy detects TLS records (`0x14`–`0x17`) and logs them clearly rather than showing parse errors. With `--tls`, the proxy terminates TLS on both legs and decodes the plaintext TDS.
 
 5. **Best-effort token parsing** — Unknown tokens are logged with their byte value but don't crash the parser. The token stream parser advances past unrecognized tokens where possible.
 
@@ -279,6 +323,6 @@ Files can be read offline with `--read capture_001.tdscap`.
 
 ## Limitations
 
-- **Encrypted connections**: After TLS handshake, Login7 and subsequent packets encrypted within the TLS tunnel cannot be parsed. The proxy logs these as "TLS ApplicationData".
-- **TDS over TLS**: The proxy only works when the SQL Server connection is unencrypted or during the initial PreLogin/TLS negotiation phase. Once full TLS is established, only packet-level metadata (type, length, direction) is visible.
-- **Bulk Load**: Bulk insert payloads are logged with size only.
+- **Encrypted connections without `--tls`**: Login7 and later packets protected by TLS cannot be parsed; the proxy logs them as "TLS ApplicationData". Use `--tls` to decode them.
+- **TLS interception**: Clients must trust the proxy certificate; TDS 7.x legs use TLS 1.2 only; TLS interception is proxy-mode only (`--read` works on the decrypted dumps).
+- **Bulk Load**: payloads over 4 MB (`MaxBulkLoadDecodeBytes` in `TdsMessageAssembler`) are not buffered; only their size is logged. `SqlBulkCopy` sends `json` columns as `varchar(max)`, so that is the type shown in the Bulk Load COLMETADATA.
