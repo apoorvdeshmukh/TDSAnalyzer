@@ -562,7 +562,9 @@ public sealed class TdsProxy
             else
             {
                 LogTls(ctx, $"Client leg failed: {detail}");
-                LogTls(ctx, "Hint: the client may have rejected the proxy certificate. Connect with TrustServerCertificate=true, or pass --tls-cert with a certificate the client trusts.");
+                LogTls(ctx, useAlpn
+                    ? "Hint: the client may have rejected the proxy certificate. Strict mode (Encrypt=Strict) ignores TrustServerCertificate: give the client the proxy certificate (--tls-export-cert proxy.pem, then ServerCertificate=proxy.pem in Microsoft.Data.SqlClient), or pass --tls-cert with a certificate the client trusts."
+                    : "Hint: the client may have rejected the proxy certificate. Connect with TrustServerCertificate=true, or pass --tls-cert with a certificate the client trusts.");
             }
             return null;
         }

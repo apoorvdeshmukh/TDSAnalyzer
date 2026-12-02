@@ -80,6 +80,15 @@ dotnet run -- --server sqlserver.local --tls --tls-cert fullchain.pem --tls-key 
 dotnet run -- --server sqlserver.local --tls --server-cert-sha256 DC:54:D1:...:2B:CF
 ```
 
+Strict mode (`Encrypt=Strict`) ignores `TrustServerCertificate`, so the client must be told to trust the proxy certificate. With Microsoft.Data.SqlClient (verified with 7.1.2) export the proxy's public certificate and point the client at it; no trust-store changes are needed. The generated certificate is new on every start, and the export is rewritten each time:
+
+```bash
+dotnet run -- --server sqlserver.local --tls --tls-export-cert proxy.pem --server-cert sql-cert.cer
+```
+```
+Server=localhost,11433;Integrated Security=SSPI;Encrypt=Strict;ServerCertificate=proxy.pem;
+```
+
 `--tls-cert`, `--tls-key`, `--tls-cert-password`, `--tls-export-cert`, `--server-cert` and `--server-cert-sha256` require `--tls`. `--server-cert` and `--server-cert-sha256` are mutually exclusive.
 
 ---
