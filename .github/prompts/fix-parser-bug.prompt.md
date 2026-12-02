@@ -16,8 +16,9 @@ Diagnose and fix token parsing issues in TDSAnalyzer, typically manifesting as `
 
 4. **Check common root causes**:
    - **Wrong body size**: Most common. Example: DONE token is 12 bytes in TDS 7.2+ but old code reads 8, leaving 4 bytes that corrupt the next token read.
-   - **Wrong length encoding**: Some tokens use ushort length prefix, others have inline fixed fields. RETURNVALUE (0xAC) is NOT length-prefixed despite appearing between length-prefixed tokens.
-   - **Missing TYPE_INFO fields**: Forgetting collation (5 bytes) after NVARCHAR/VARCHAR maxlength, or precision+scale for DECIMAL/NUMERIC.
+   - **Wrong length encoding**: Some tokens use ushort length prefix, others have inline fixed fields. RETURNVALUE (0xAC) is NOT length-prefixed despite appearing between length-prefixed tokens; its value is decoded by the shared `TryReadTypedValue`, so a type bug there desyncs the rest of the stream (typically `Token: 0xD0 (unrecognized)`).
+   - **Missing TYPE_INFO fields**: Forgetting collation (5 bytes) after NVARCHAR/VARCHAR/CHAR maxlength (binary/varbinary have none), or precision+scale for DECIMAL/NUMERIC.
+   - **Wrong unit in TYPE_INFO**: VECTOR maxlen is bytes (8 + dims × elementSize), not dimensions.
    - **PLP vs classic encoding**: `maxlength == 0xFFFF` for USHORTLEN types means PLP encoding, not a 65535-byte value.
    - **CekTable in COLMETADATA**: Always Encrypted adds a CekTable block between column count and first column definition.
 
