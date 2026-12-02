@@ -47,6 +47,7 @@ Client ──TCP──► TdsProxy.ForwardAsync(C→S) ──TCP──► SQL Se
 **Ordering guarantees:**
 - Within a connection, lines appear in true byte-arrival order across both directions — not lock-acquisition order.
 - Across connections, each connection's multi-line block emits atomically to the console (no interleaving at block granularity); block-vs-block ordering across connections is approximately arrival order but not strictly serialized.
+- When either forwarding direction ends, the other direction's pending read is cancelled, but any chunk already read is allowed to finish forwarding and queueing before the connection logger is flushed and disposed.
 
 **With `--tls`:** `RunTlsInterceptAsync` reads PreLogin, picks full/login-only/strict/plaintext from the server's `ENCRYPTION` value, then `TryEstablishTlsAsync` opens two `SslStream`s (server leg first, then client leg; handshakes wrapped by `TdsHandshakeStream` for TDS 7.x). `ForwardAsync` then runs on the decrypted streams, so everything downstream (parsing, dump, log) is unchanged. Writes to an `SslStream` go through `WritePacketAlignedAsync` (one TDS packet per TLS record).
 

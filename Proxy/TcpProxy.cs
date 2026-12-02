@@ -369,13 +369,17 @@ public sealed class TdsProxy
 
     private async Task RunBidirectionalAsync(Stream clientSide, Stream serverSide, ConnectionContext ctx, DirectionState clientToServerState, DirectionState serverToClientState)
     {
-        // Run both forwarding directions concurrently
-        Task clientToServer = ForwardAsync(clientSide, serverSide, PacketDirection.ClientToServer, ctx, clientToServerState, null);
-        Task serverToClient = ForwardAsync(serverSide, clientSide, PacketDirection.ServerToClient, ctx, serverToClientState, null);
+        // Cancel only the other direction's pending read after one side ends. Any chunk
+        // already read must finish forwarding and enqueue its ordered log block before teardown.
+        using var readCancellation = CancellationTokenSource.CreateLinkedTokenSource(_cancellationToken);
+        Task clientToServer = ForwardAsync(clientSide, serverSide, PacketDirection.ClientToServer, ctx,
+            clientToServerState, null, readCancellation.Token);
+        Task serverToClient = ForwardAsync(serverSide, clientSide, PacketDirection.ServerToClient, ctx,
+            serverToClientState, null, readCancellation.Token);
 
-        Task finished = await Task.WhenAny(clientToServer, serverToClient);
-        if (finished.IsFaulted)
-            ctx.Log.WriteLine($"[{Timestamp()}] [{ctx.ConnTag}] Forwarding error: {finished.Exception?.GetBaseException()}");
+        await Task.WhenAny(clientToServer, serverToClient);
+        readCancellation.Cancel();
+        await Task.WhenAll(clientToServer, serverToClient);
     }
 
     private static void LogTls(ConnectionContext ctx, string message) =>
@@ -586,18 +590,19 @@ public sealed class TdsProxy
     /// it returns false when the connection ends or is cancelled. Parsing state lives
     /// in <paramref name="state"/> so a later call can continue the same stream.
     /// </summary>
-    private async Task<bool> ForwardAsync(Stream source, Stream destination, PacketDirection direction, ConnectionContext ctx, DirectionState state, PacketObserver? observer)
+    private async Task<bool> ForwardAsync(Stream source, Stream destination, PacketDirection direction, ConnectionContext ctx, DirectionState state, PacketObserver? observer, CancellationToken? readCancellationToken = null)
     {
         byte[] readBuffer = state.ReadBuffer;
         FileStream? dumpStream = ctx.DumpStream;
         SemaphoreSlim? dumpLock = ctx.DumpLock;
         ConnectionLogger log = ctx.Log;
+        CancellationToken readToken = readCancellationToken ?? _cancellationToken;
 
         try
         {
             while (!_cancellationToken.IsCancellationRequested)
             {
-                int bytesRead = await source.ReadAsync(readBuffer.AsMemory(), _cancellationToken);
+                int bytesRead = await source.ReadAsync(readBuffer.AsMemory(), readToken);
                 if (bytesRead == 0)
                     break;
 
