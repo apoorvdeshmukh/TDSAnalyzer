@@ -36,10 +36,15 @@ public class SqlTests
         using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(45));
         var proxy = new TdsProxy(new ProxyOptions
         {
-            ServerHost = "127.0.0.1", ServerPort = port,
-            ListenAddress = IPAddress.Loopback, ListenPort = 0,
-            TlsIntercept = true, ServerCertFile = cert, TlsExportCertFile = FileAt("proxy.pem"),
-            DumpFile = FileAt("trace"), LogFile = FileAt("trace")
+            ServerHost = "127.0.0.1",
+            ServerPort = port,
+            ListenAddress = IPAddress.Loopback,
+            ListenPort = 0,
+            TlsIntercept = true,
+            ServerCertFile = cert,
+            TlsExportCertFile = FileAt("proxy.pem"),
+            DumpFile = FileAt("trace"),
+            LogFile = FileAt("trace")
         }, stop.Token);
 
         string? password = Environment.GetEnvironmentVariable("TDS_TEST_PASSWORD");
@@ -48,9 +53,14 @@ public class SqlTests
         {
             var options = new SqlConnectionStringBuilder
             {
-                DataSource = $"tcp:127.0.0.1,{target}", InitialCatalog = "master",
-                IntegratedSecurity = password == null, Pooling = false, MultipleActiveResultSets = mars,
-                ConnectTimeout = 6, ConnectRetryCount = 0, ServerCertificate = pin
+                DataSource = $"tcp:127.0.0.1,{target}",
+                InitialCatalog = "master",
+                IntegratedSecurity = password == null,
+                Pooling = false,
+                MultipleActiveResultSets = mars,
+                ConnectTimeout = 6,
+                ConnectRetryCount = 0,
+                ServerCertificate = pin
             };
             if (password != null)
             {
@@ -113,8 +123,8 @@ public class SqlTests
                 Assert.False(r.NextResult());
             }
             cmd.CommandText = "SELECT @s, @n";
-            cmd.Parameters.Add("@s",SqlDbType.NVarChar,-1).Value = new StringReader("STREAM_OK");
-            cmd.Parameters.Add("@n",SqlDbType.Int).Value = 54321;
+            cmd.Parameters.Add("@s", SqlDbType.NVarChar, -1).Value = new StringReader("STREAM_OK");
+            cmd.Parameters.Add("@n", SqlDbType.Int).Value = 54321;
             using (var r = await cmd.ExecuteReaderAsync(stop.Token))
             {
                 Assert.True(r.Read());
@@ -130,9 +140,9 @@ public class SqlTests
                 Assert.Equal(876543, await other.ExecuteScalarAsync(stop.Token));
             }
             Assert.True(reader.Read());
-            Assert.Equal("12345678901234567890123456789012345678",reader.GetSqlDecimal(0).ToString());
-            Assert.Equal(18000,reader.GetString(1).Length);
-            Assert.Equal(445566,reader.GetInt32(2));
+            Assert.Equal("12345678901234567890123456789012345678", reader.GetSqlDecimal(0).ToString());
+            Assert.Equal(18000, reader.GetString(1).Length);
+            Assert.Equal(445566, reader.GetInt32(2));
         }
 
         async Task CheckTrace(string trace, bool jdbc)
@@ -144,18 +154,18 @@ public class SqlTests
                 live = File.ReadAllText(FileAt(trace + ".txt"));
                 if (live.Contains("Connection closed")) break;
             }
-            Assert.Contains("Connection closed",live);
-            Assert.Contains("matches pinned certificate",live);
+            Assert.Contains("Connection closed", live);
+            Assert.Contains("matches pinned certificate", live);
             VerifyRows(FileAt(trace + ".tdscap"), modern, jdbc);
             var original = Console.Out;
             using var captured = new StringWriter();
             try
             {
                 Console.SetOut(captured);
-                await DumpReader.ReadDumpAsync(FileAt(trace + ".tdscap"),true,false);
+                await DumpReader.ReadDumpAsync(FileAt(trace + ".tdscap"), true, false);
             }
             finally { Console.SetOut(original); }
-            foreach (var output in new[]{live,captured.ToString()})
+            foreach (var output in new[] { live, captured.ToString() })
             {
                 Assert.DoesNotContain("[decode error", output);
                 Assert.DoesNotContain("[truncated", output);
@@ -165,11 +175,11 @@ public class SqlTests
                     Assert.Contains("654321", output);
                     continue;
                 }
-                Assert.Contains("@s nvarchar(max) = 'STREAM_OK'",output);
-                Assert.Contains("@n int = 54321",output);
-                Assert.Contains("| 12345678901234567890123456789012345678",output);
-                Assert.Contains("445566",output);
-                if (mars) Assert.Contains("[SID ",output);
+                Assert.Contains("@s nvarchar(max) = 'STREAM_OK'", output);
+                Assert.Contains("@n int = 54321", output);
+                Assert.Contains("| 12345678901234567890123456789012345678", output);
+                Assert.Contains("445566", output);
+                if (mars) Assert.Contains("[SID ", output);
             }
         }
 
@@ -208,7 +218,7 @@ public class SqlTests
         {
             stop.Cancel();
             if (running != null) await running;
-            dir.Delete(recursive:true);
+            dir.Delete(recursive: true);
         }
     }
 

@@ -91,7 +91,7 @@ public class DecoderTests
         {
             var stream = new TraceDecoder();
             Assert.Empty(stream.Feed(p, 0, i));
-            byte[] tail = [..p[i..], ..p];
+            byte[] tail = [.. p[i..], .. p];
             var packets = stream.Feed(tail, 0, tail.Length);
             Assert.Equal(2, packets.Count);
             Assert.All(packets, x => Assert.Equal("42", x.Tokens[1].Values![0]));
@@ -103,9 +103,9 @@ public class DecoderTests
     public async Task InterleavedSessionFrames()
     {
         var p = Answer();
-        byte[] bytes = [..Smp(1,p[..6]), ..Smp(2,p), ..Smp(1,p[6..])];
+        byte[] bytes = [.. Smp(1, p[..6]), .. Smp(2, p), .. Smp(1, p[6..])];
         var stream = new TraceDecoder();
-        var packets = bytes.SelectMany(b => stream.Feed([b],0,1)).ToArray();
+        var packets = bytes.SelectMany(b => stream.Feed([b], 0, 1)).ToArray();
         Assert.Equal(new ushort?[] { 2, 1 }, packets.Select(t => t.Sid));
         Assert.All(packets, x => Assert.Equal("42", x.Tokens[1].Values![0]));
         using var target = new RecordingStream();
@@ -113,7 +113,7 @@ public class DecoderTests
         await writer.WriteAsync(target, bytes.AsMemory(0, 5), default);
         await writer.WriteAsync(target, bytes.AsMemory(5), default);
         Assert.Equal(bytes, target.ToArray());
-        Assert.Equal(new[] {5,17,57,51}, target.Writes);
+        Assert.Equal(new[] { 5, 17, 57, 51 }, target.Writes);
     }
 
     private sealed class RecordingStream : MemoryStream
@@ -141,21 +141,21 @@ public class DecoderTests
     [Fact]
     public void RpcBatchAndHeaderFlags()
     {
-        Assert.Equal(new[]{"RPC: p","RPC: q"},Decode(new TdsRpcBuilder().Call("p").Call("q").Build()).Details.Select(x=>x.Trim()));
+        Assert.Equal(new[] { "RPC: p", "RPC: q" }, Decode(new TdsRpcBuilder().Call("p").Call("q").Build()).Details.Select(x => x.Trim()));
         var header = Decode(Batch("SELECT 42", reset: true)).Header!;
         Assert.Contains("RESETCONNECTION", header.StatusText);
         Assert.True(header.IsEndOfMessage);
-        Assert.Contains(Decode(Attention()).Details,s=>s.Contains("Attention"));
+        Assert.Contains(Decode(Attention()).Details, s => s.Contains("Attention"));
     }
 
     [Fact]
     public void DoneUsesNegotiatedVersionAndValidity()
     {
         Assert.Null(Decode(new TdsMessageBuilder().Done().Build()).Tokens.Single().Count);
-        Assert.Equal(0UL,Decode(new TdsMessageBuilder().Done(0).Build()).Tokens.Single().Count);
+        Assert.Equal(0UL, Decode(new TdsMessageBuilder().Done(0).Build()).Tokens.Single().Count);
         var data = Legacy();
-        var stream = new TraceDecoder(new TdsSession {Version=0x71000001});
-        Assert.Equal(new ulong?[]{1,2},stream.Feed(data,0,data.Length).Single().Tokens.Select(t=>t.Count));
+        var stream = new TraceDecoder(new TdsSession { Version = Tds71 });
+        Assert.Equal(new ulong?[] { 1, 2 }, stream.Feed(data, 0, data.Length).Single().Tokens.Select(t => t.Count));
     }
 
     [Theory]
@@ -186,7 +186,7 @@ public class DecoderTests
         Assert.Equal(token.ToString(), TdsTokenType.GetName(e.Tokens[0].Type));
         Assert.Equal(length, e.Tokens[0].Length);
         Assert.Equal(length, e.Tokens[1].Offset);
-        Assert.Equal(0UL,e.Tokens[1].Count);
+        Assert.Equal(0UL, e.Tokens[1].Count);
     }
 
     [Theory]
@@ -197,7 +197,7 @@ public class DecoderTests
     {
         var packet = Decode(new TdsMessageBuilder().Incomplete(type).Done(0).Build());
         Assert.Empty(packet.Tokens);
-        Assert.Contains(packet.Details, s=>s.Contains("unsupported") || s.Contains("not decoded"));
+        Assert.Contains(packet.Details, s => s.Contains("unsupported") || s.Contains("not decoded"));
     }
 
     [Fact]
@@ -206,8 +206,8 @@ public class DecoderTests
         var result = Decode(new TdsMessageBuilder().Metadata(("x", Int(42))).Alternate(2, "A", 99).Done(0).Build());
         Assert.Equal(new[] { Token.COLMETADATA, Token.ALTMETADATA, Token.ALTROW, Token.DONE },
             result.Tokens.Select(t => (Token)t.Type));
-        Assert.Equal("99",result.Tokens[2].Values![0]);
-        Assert.Equal("A",result.Tokens[2].Columns![0].Name);
+        Assert.Equal("99", result.Tokens[2].Values![0]);
+        Assert.Equal("A", result.Tokens[2].Columns![0].Name);
     }
 
     [Theory]
@@ -218,17 +218,17 @@ public class DecoderTests
         var result = Decode(new TdsMessageBuilder().ClassificationFeature(version)
             .Metadata(("x", Int(42))).Classification(version).Row(Int(42)).Done(1).Build());
         Assert.Equal(Token.DATACLASSIFICATION, (Token)result.Tokens[2].Type);
-        Assert.Equal("42",result.Tokens[3].Values![0]);
-        Assert.Equal(1UL,result.Tokens[4].Count);
+        Assert.Equal("42", result.Tokens[3].Values![0]);
+        Assert.Equal(1UL, result.Tokens[4].Count);
     }
 
     [Fact]
     public void TableParameterFollowedByScalar()
     {
         var rpc = new TdsRpcBuilder().Call("p").IntTable("", "T", 42).Parameter("@i", Int(42)).Build();
-        var e=Decode(rpc);
-        Assert.Contains(e.Details,d=>d.Contains("TVP T = 1 row"));
-        Assert.Contains(e.Details,d=>d.Contains("@i int = 42"));
+        var e = Decode(rpc);
+        Assert.Contains(e.Details, d => d.Contains("TVP T = 1 row"));
+        Assert.Contains(e.Details, d => d.Contains("@i int = 42"));
     }
 
     [Fact]
@@ -236,7 +236,7 @@ public class DecoderTests
     {
         var p = Decode(new TdsMessageBuilder().Metadata(("x", Int(null))).NbcRow(Int(null)).Done(0).Build());
         Assert.Null(p.Tokens[1].Values![0]);
-        Assert.Equal(0UL,p.Tokens[2].Count);
+        Assert.Equal(0UL, p.Tokens[2].Count);
     }
 
     [Fact]
@@ -245,32 +245,32 @@ public class DecoderTests
         foreach (var p in new[] { Answer(), Rpc(NVarCharMax("A", true)),
             Result(("big", Decimal(BigInteger.Parse(Big), 38)), ("tail", Int(445566))), Missing(), JsonVector() })
         {
-            for(int i=1;i<p.Length;i++)
+            for (int i = 1; i < p.Length; i++)
             {
-                var decoder=new TraceDecoder();
-                Assert.Empty(decoder.Feed(p,0,i));
+                var decoder = new TraceDecoder();
+                Assert.Empty(decoder.Feed(p, 0, i));
                 Assert.Single(decoder.Finish());
-                if(i>=8)
+                if (i >= 8)
                 {
-                    var shortPacket=p[..i];
-                    BinaryPrimitives.WriteUInt16BigEndian(shortPacket.AsSpan(2),(ushort)i);
+                    var shortPacket = p[..i];
+                    BinaryPrimitives.WriteUInt16BigEndian(shortPacket.AsSpan(2), (ushort)i);
                     Assert.NotNull(Decode(shortPacket).Header);
                 }
             }
         }
-        var bad=Decode(new TdsMessageBuilder().OversizedState().Build());
-        Assert.Contains(bad.Details,x=>x.Contains("truncated"));
+        var bad = Decode(new TdsMessageBuilder().OversizedState().Build());
+        Assert.Contains(bad.Details, x => x.Contains("truncated"));
     }
 
     [Fact]
     public void ViewsShareOneDecodedResult()
     {
-        var p=Decode(Answer());
-        Assert.Contains(TraceRenderer.Render(p,"C1"),s=>s.Contains("+000E  6 B  ROW"));
-        Assert.Contains("count=1",Assert.Single(TraceRenderer.Render(p,"C1",view:TraceFormat.Timeline)));
-        var exchange=TraceRenderer.Render(p,"C1",view:TraceFormat.Exchange).ToArray();
-        Assert.Contains(exchange,s=>s.Contains("| 42"));
-        Assert.DoesNotContain(exchange,s=>s.Contains("Header"));
+        var p = Decode(Answer());
+        Assert.Contains(TraceRenderer.Render(p, "C1"), s => s.Contains("+000E  6 B  ROW"));
+        Assert.Contains("count=1", Assert.Single(TraceRenderer.Render(p, "C1", view: TraceFormat.Timeline)));
+        var exchange = TraceRenderer.Render(p, "C1", view: TraceFormat.Exchange).ToArray();
+        Assert.Contains(exchange, s => s.Contains("| 42"));
+        Assert.DoesNotContain(exchange, s => s.Contains("Header"));
     }
 
     [Fact]
@@ -350,7 +350,7 @@ public class DecoderTests
             Console.SetOut(saved);
             File.Delete(path);
         }
-        Assert.Contains(expected,result.ToString());
+        Assert.Contains(expected, result.ToString());
     }
 
     [Fact]
@@ -392,11 +392,11 @@ public class DecoderTests
     private static void CheckParameter(SqlValue value, string expected)
     {
         var request = Decode(Rpc(value));
-        Assert.Contains(request.Details,d=>d.EndsWith("= "+expected));
-        Assert.Contains(request.Details,d=>d.Contains("@i int = 42"));
+        Assert.Contains(request.Details, d => d.EndsWith("= " + expected));
+        Assert.Contains(request.Details, d => d.Contains("@i int = 42"));
         var result = Decode(new TdsMessageBuilder().ReturnValue(value).Done(0).Build());
-        Assert.Contains(result.Details,d=>d.Contains(expected));
-        Assert.Equal(0UL,result.Tokens.Last().Count);
+        Assert.Contains(result.Details, d => d.Contains(expected));
+        Assert.Equal(0UL, result.Tokens.Last().Count);
     }
 
     [Fact]
