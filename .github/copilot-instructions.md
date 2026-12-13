@@ -13,7 +13,7 @@ Read [AGENTS.md](../AGENTS.md), [ARCHITECTURE.md](../ARCHITECTURE.md) and [TESTI
 - Proxy/FrameWriter separates TLS writes. Tds/TraceDecoder frames all inputs and demultiplexes SMP. Tds/TraceRenderer owns the default tree and opt-in timeline and exchange views.
 - Tds/MetadataReader reads nested structures. Tds/WireValue owns PLP, decimal and code pages. TryTypeInfo and ReadValues share scalar semantics across RPCs and row tokens.
 - Keep file-scoped namespaces and nullable annotations. Prefer spans and BinaryPrimitives. Validate lengths before advancing. Return diagnostics on unsupported input.
-- Test before changing behavior. Run dotnet test tests/Unit. Use the opt-in integration suite for actual server, MARS and TLS behavior. Never commit a live login capture.
+- Test before changing behavior. Run dotnet test tests/Unit. Use the opt-in integration suite for actual server, MARS and TLS behavior. Use test builders for synthetic cases and live SQL queries for regressions. No checked-in packet data. Run extended compatibility only on demand.
 - MS-TDS is authoritative. Prefer feature negotiation over inference. Targets are 7.4 and 8.0. Captures without negotiation are best effort.
 
 ## Common Pitfalls

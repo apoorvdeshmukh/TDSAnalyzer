@@ -49,3 +49,9 @@ For 7.x, exchange PRELOGIN first. ENCRYPT_OFF uses login-only TLS, ENCRYPT_ON an
 ## CLI interface
 
 See [README](README.md#how-to-run) for the full CLI. Use --format tree, timeline or exchange and --loopback for local-only tests. The dump layout is documented [here](README.md#dump-file-format).
+
+## Test boundaries
+
+The test writers in tests/Unit construct messages independently of the decoder. SqlValue separates type metadata from row bytes. TdsMessageBuilder and TdsRpcBuilder compose responses and requests. Replay tests create temporary dump records with explicit stream boundaries.
+
+The separate tests/E2E project drives SqlClient and optionally JdbcProbe.java directly and through a loopback proxy. Tests read server records from each temporary dump with TraceDecoder and also check live and replay output. The CI script in .github/scripts/sql-regression.sh provisions the isolated SQL Server instance. See [TESTING.md](TESTING.md).
