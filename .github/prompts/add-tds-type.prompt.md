@@ -14,5 +14,5 @@ Add support for parsing a new SQL Server data type in the TDS protocol analyzer.
 
 3. Add TYPE_INFO to TdsColumnParser.TryTypeInfo. Add SQL declaration formatting to ColumnInfo.SqlType.
 4. Implement one scalar decoder in ReadValues or WireValue. Cover ROW, NBCROW, RPC and RETURNVALUE where legal. Keep null, empty and literal NULL distinct. Test a following field and fragmented data.
-5. Add typed assertions and a renderer test to tests/Unit. Use synthetic data only. Add a driver case to tests/E2E when the encoding depends on negotiation.
+5. Add typed assertions and a renderer test to tests/Unit. Extend SqlValue independently of the product parser. Never paste encoded packets. Add a driver case to tests/E2E when the encoding depends on negotiation.
 6. Run the offline tests, document integration results and update TESTING.md and the protocol instructions.

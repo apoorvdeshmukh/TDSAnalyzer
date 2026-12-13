@@ -9,7 +9,7 @@ dotnet build TDSAnalyzer.sln -c Release
 dotnet test tests/Unit -c Release
 ```
 
-The product targets .NET 8 and has no package dependencies. Test packages live under `tests/`. The unit suite requires no SQL Server, network traffic, certificate or administrator access after restore. A pull request runs the offline suite on Windows and Linux. Use `dotnet test TDSAnalyzer.sln` to include integration tests, which skip without explicit opt-in.
+The product targets .NET 8 and has no package dependencies. Test packages live under `tests/`. The unit suite requires no SQL Server, network traffic, certificate or administrator access after restore. A pull request runs the offline suite on Windows and Linux and a separate SQL Server 2025 regression job. Use `dotnet test TDSAnalyzer.sln` to include integration tests, which skip without explicit opt-in.
 
 For each decoder change add a minimal, independently specified input with an expected value, consumed length, and a following field or token. Test a null, a boundary and a truncated version when applicable. Assert `TracePacket.Tokens` before presentation. Test the renderer separately. Use decimal strings for exact values. Require the same ordered event projection for all legal stream partitions. Include one-byte reads, coalescing, incomplete tails and session interleave.
 
@@ -21,7 +21,7 @@ This lists the strongest **sampled** assertion per family in `tests/Unit/Decoder
 |---|---|---|---|
 | 1, 2 | ALTMETADATA, ALTROW | Alternate ID, one computed column and value | Multiple aggregates, BY columns |
 | 3, 17, 23 | COLINFO, ORDER, TABNAME | Boundaries | Multipart names, browse columns, multiple ordinals |
-| 4, 15, 20 | COLMETADATA, NBCROW, ROW | Real values and offsets, bitmap crosses byte boundary | Optional metadata, encrypted columns, mixed null patterns |
+| 4, 15, 20 | COLMETADATA, NBCROW, ROW | Typed values and offsets, bitmap crosses byte boundary | Optional metadata, encrypted columns, mixed null patterns |
 | 5 | DATACLASSIFICATION | Versions 1 and 2 preserve next row | Check each label, property and rank |
 | 6–8 | DONE, DONEINPROC, DONEPROC | Boundaries, validity, legacy and modern widths | Status combinations, cancellation and counts above 32 bits |
 | 9, 10, 13 | ENVCHANGE, ERROR, INFO | Boundaries | Routing, transaction IDs, multiple error and info messages |
@@ -35,7 +35,7 @@ All 24 entries have at least a sample. Full conformance also requires token orde
 
 ## Integration tests
 
-Use an isolated SQL Server supporting strict encryption, a public server PEM, TCP on loopback and an account able to connect to master and query its own connection via sys.dm_exec_connections. The Windows test harness uses integrated authentication. The optional and mandatory paths require a server that permits both. The test never modifies the certificate store, service, database schema or server settings.
+Use an isolated SQL Server supporting strict encryption, a public server PEM, TCP on loopback and an account able to connect to master and query its own connection via sys.dm_exec_connections. With TDS_TEST_PASSWORD unset the Windows test harness uses integrated authentication. The container sets it for a disposable tds_test login. The optional and mandatory paths require a server that permits both. The test never modifies the certificate store, service, database schema or server settings.
 
 ```powershell
 $env:TDS_TEST_CERT = (Resolve-Path .\server.pem).Path
@@ -48,11 +48,19 @@ Check that six cases ran with zero skips. Each runs directly and then through an
 ## Release gates and expansion
 
 1. Keep PR checks deterministic. Require the offline suite, clean build, no unhandled exceptions and no unaccounted bytes in supported samples.
-2. On a dedicated trusted Windows runner, run the opt-in suite before release. Never run untrusted pull requests on a machine with SQL credentials. Add JDBC to automated CI once a JDK and integrated authentication library are provisioned. Until then repeat equivalent read-only queries with JDBC and compare each driver with its own direct result.
+2. Review changes to the workflow, scripts, builders and assertions. Run the extended matrix manually before releases or when changing driver-specific handling. Never run untrusted pull requests on a machine with real SQL credentials.
 3. Add server-specific tests for certificate rejection, TLS passthrough opacity, pooled resets, ATTENTION plus recovery, prepare/execute, TVP, large bulk copy and MARS reuse. Validate capture order as well as end results.
 4. Expand transport tests to reordered and retransmitted TCP, gap reporting, PCAPNG interfaces and sequence wrap. Run deterministic truncation sweeps plus seeded randomized chunking and resource-limit checks. Minimize failures to regression fixtures.
 5. Track allocated bytes, throughput and maximum retained memory separately for framing, decoding, rendering and live forwarding. Benchmark repeated small commands and large results. Do not infer proxy latency from a decoder microbenchmark.
 
-## Fixture policy
+## Regression inputs and CI
 
-`tests/Unit/Fixtures` is the only tracked capture directory. The eight SQL Server samples (amount38, big38, boxed, clock7, dto, echoed, js and missing) contain synthetic result values only. Their timestamps and SPIDs are zeroed. Other samples are constructed messages. The two-packet example deliberately uses a short first packet to exercise assembly. The legacy example needs explicit version context. Never check in connection handshakes, authentication, personal data, production SQL, private keys or raw live dumps.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for test examples. The Linux source check rejects tracked captures, hex files and opaque encoded strings in test code. Keep traces temporary. A synthetic test can cover a nonconforming message but cannot establish what SQL Server emits.
+
+Every PR runs SqlClient against a fresh SQL Server 2025 Developer container. The job builds from the checked-out commit before generating credentials. It connects on loopback in an internal Docker network with no published ports, pins the server certificate, checks the server major version and requires six passing cases. Only the database container gets the private key. The test login has VIEW SERVER PERFORMANCE STATE for the connection DMV. There are no repository secrets or uploaded dumps. Verify changes to the test harness during review because a PR can modify its own assertions.
+
+The live tests also compare ordered decoded server rows with known results for compact decimal, time, datetime2, datetimeoffset, CP1252, nulls, empty strings, money, sql_variant and, on 2025, JSON and vector. SQL Server 2022 omits only the JSON/vector query.
+
+After the workflow reaches the default branch, open **Actions → Decoder tests → Run workflow**. Choose 2022, 2025 or both and toggle JDBC. The optional JDBC probe checks a streamed prepared statement and trailing integer directly and through the proxy for each encryption mode without MARS. It uses a checksum-verified Microsoft JDBC jar and a pinned JDK. There is no schedule. Pushes to main run offline tests only.
+
+To reproduce the job on a disposable x64 Linux machine with Docker, sudo and OpenSSL, review the [SQL Server license terms](https://go.microsoft.com/fwlink/?linkid=857698) first. The script accepts them for Developer edition. It tests committed HEAD. Run `SERVER=2025 JDBC=false bash .github/scripts/sql-regression.sh`. To run JDBC locally with the .NET suite, set `TDS_JDBC_JAR` to the absolute driver jar path and put Java 17+ on PATH. Windows integrated authentication also requires the matching JDBC authentication DLL on PATH. Never commit local credentials, keys or raw live dumps.

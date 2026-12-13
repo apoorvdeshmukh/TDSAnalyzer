@@ -1,17 +1,62 @@
 name: Decoder tests
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      server:
+        description: SQL Server release
+        type: choice
+        options: ['2025', '2022', both]
+        default: '2025'
+      jdbc:
+        description: Include Microsoft JDBC probes
+        type: boolean
+        default: true
+
 permissions:
   contents: read
+
+concurrency:
+  group: decoder-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   offline:
+    if: github.event_name != 'workflow_dispatch'
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-24.04, windows-2025]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: '8.0.x'
+      - name: Check test sources
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/check-sources.sh
       - run: dotnet build TDSAnalyzer.sln -c Release
       - run: dotnet test tests/Unit -c Release --no-build
+
+  regression:
+    if: github.event_name != 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        server: ${{ fromJSON(inputs.server == 'both' && '["2022","2025"]' || inputs.server == '2022' && '["2022"]' || '["2025"]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Run direct, proxy and replay checks
+        env:
+          SERVER: ${{ matrix.server }}
+          JDBC: ${{ github.event_name == 'workflow_dispatch' && inputs.jdbc }}
+        run: bash .github/scripts/sql-regression.sh
