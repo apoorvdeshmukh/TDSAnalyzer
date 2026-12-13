@@ -1,50 +1,26 @@
 ---
-description: "Diagnose and fix a TDS parser bug where tokens are misread or 0x00 (unrecognized) appears"
+description: "Diagnose TDS framing, token alignment and rendering issues"
 ---
 
-# Fix TDS Parser Bug
+# Fix a TDS parser bug
 
-Diagnose and fix token parsing issues in TDSAnalyzer, typically manifesting as `Token: 0x00 (unrecognized)` or garbled output.
+Follow [AGENTS.md](../../AGENTS.md), the [architecture diagrams](../../ARCHITECTURE.md) and the [protocol guide](../instructions/tds-protocol.instructions.md).
 
-## Diagnosis Steps
+## Reproduce
 
-1. **Capture binary data** — Run with `--dump capture` to get `.tdscap` files with raw bytes.
+1. Start with a failing typed test from [CONTRIBUTING.md](../../CONTRIBUTING.md). Use a read-only SQL case for behavior that depends on a driver or negotiated feature.
+2. If necessary, reproduce with disposable data in a local [proxy session](../../README.md#how-to-run). Add `--dump capture --log capture`. For encrypted traffic use [live interception](../../README.md#tls-interception) with a server pin. Never commit a dump, encoded packet, key or credential.
+3. Replay locally with `dotnet run -- --read capture_001.tdscap --format tree`. Add `--hex` only when necessary and protect the output. Record direction, SID, packet and last valid token. Token offsets start in the assembled message body. They are different from file offsets and TCP sequence numbers.
 
-2. **Identify the failing offset** — Look at the `.txt` log for the last successfully parsed token before the error. Note the token type, then find it in the `.tdscap` binary.
+## Isolate the cause
 
-3. **Read the raw bytes** — Starting from the last good token, manually trace through the binary according to MS-TDS spec to see where the parser diverges from reality.
+- Compare `TracePacket.Tokens` and `Details` with the displayed output. If only one view fails, check `TraceRenderer` and `ExchangeTracker` first.
+- For missing or interleaved data, check TCP reassembly, stream splits, SMP length and SID, EOM and per-direction state. A raw TLS record is opaque.
+- For a shifted token, inspect the preceding field in [MS-TDS](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/). Check DONE width, RETURNVALUE inline fields, negotiated CEK metadata and classification version.
+- For incorrect values, check collation, precision, scale, vector byte length, NBCROW bitmap and PLP null, empty and unknown-length cases. Use [SqlClient](https://github.com/dotnet/SqlClient) or [JDBC](https://github.com/microsoft/mssql-jdbc) to compare driver behavior.
 
-4. **Check common root causes**:
-   - **Wrong body size**: Most common. Example: DONE token is 12 bytes in TDS 7.2+ but old code reads 8, leaving 4 bytes that corrupt the next token read.
-   - **Wrong length encoding**: Some tokens use ushort length prefix, others have inline fixed fields. RETURNVALUE (0xAC) is NOT length-prefixed despite appearing between length-prefixed tokens; its value is decoded by the shared `TryReadTypedValue`, so a type bug there desyncs the rest of the stream (typically `Token: 0xD0 (unrecognized)`).
-   - **Missing TYPE_INFO fields**: Forgetting collation (5 bytes) after NVARCHAR/VARCHAR/CHAR maxlength (binary/varbinary have none), or precision+scale for DECIMAL/NUMERIC.
-   - **Wrong unit in TYPE_INFO**: VECTOR maxlen is bytes (8 + dims × elementSize), not dimensions.
-   - **PLP vs classic encoding**: `maxlength == 0xFFFF` for USHORTLEN types means PLP encoding, not a 65535-byte value.
-   - **CekTable in COLMETADATA**: Always Encrypted adds a CekTable block between column count and first column definition.
+## Correct and verify
 
-## Key References
+Validate remaining bytes before reading. Use explicit byte order. Stop with a diagnostic when a boundary is unknown. Keep the correction in the shared decoder unless the defect is specific to input or presentation.
 
-- [MS-TDS specification](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds)
-- [dotnet/SqlClient TdsEnums.cs](https://github.com/dotnet/SqlClient/blob/main/src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/TdsEnums.cs) — authoritative constants
-- [dotnet/SqlClient TdsParser.cs](https://github.com/dotnet/SqlClient/blob/main/src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/TdsParser.cs) — reference implementation
-
-## Fix Pattern
-
-```csharp
-// Always bounds-check before reading
-if (pos + requiredBytes > end) yield break;
-
-// Read the correct number of bytes per the spec
-// Use BinaryPrimitives for endian-aware reads
-ushort value = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(pos));
-pos += 2;
-```
-
-## Validation
-
-After fixing, re-run with `--verbose --dump capture --log capture` and verify:
-- No `0x00 (unrecognized)` tokens in the output
-- Token sequence matches expected server behavior (COLMETADATA → ROW* → DONE)
-- All parameters and values display correctly
-
-Before editing, reduce the issue to a typed builder case in tests/Unit without packet hex. Verify token offsets and a following sentinel. Test all byte splits for framing issues. Check SID and direction for MARS. Run dotnet test tests/Unit and the opt-in E2E suite when SQL Server interaction matters. Follow TESTING.md. Never commit real dumps or authentication.
+Assert the exact value, consumed bytes and the next field or token. Exercise truncation and every split for framing changes. Run the [offline suite](../../TESTING.md#fast-path-for-every-change) and relevant [live tests](../../TESTING.md#integration-tests). Update the coverage inventory and affected instructions. Report skips.

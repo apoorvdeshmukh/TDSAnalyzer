@@ -256,12 +256,12 @@ static void PrintUsage()
           TDSAnalyzer [options]
 
         Options:
-          --loopback             Accept only local IPv4 connections
+          --loopback             Bind to 127.0.0.1 (default: all IPv4 interfaces)
           --listen-port <port>   Port to listen on (default: 11433)
           --server <host>        Target SQL Server hostname or IP (default: localhost)
           --server-port <port>   Target SQL Server port (default: 1433)
           --format <view>        tree (default), timeline or exchange
-          --verbose, -v          Compatibility flag (tree is now the default)
+          --verbose, -v          Compatibility flag. Does not change the selected view.
           --hex                  Show hex dump of each packet payload
           --dump <filepath>      Write per-connection dump files (e.g. capture_001.tdscap)
           --log <filepath>       Write human-readable logs. In proxy mode this becomes
@@ -273,10 +273,9 @@ static void PrintUsage()
                                  each TDS conversation. Output is also echoed to console.
           --read <filepath>      Read a capture file offline (.tdscap, .pcap, or .pcapng).
                                  Use --server-port to identify the SQL side of pcap flows.
-          --tls                  Intercept TLS (proxy mode only). The proxy terminates the
-                                 client's TLS session with its own certificate and opens a
-                                 separate TLS session to SQL Server, so encrypted traffic
-                                 is decoded, logged and dumped as plaintext TDS.
+          --tls                  Intercept negotiated TLS in proxy mode. The proxy uses
+                                 separate client and server TLS sessions. Decrypted TDS
+                                 can appear in logs and dumps.
           --tls-cert <file>      Certificate presented to clients: a PKCS#12 file (.pfx/.p12)
                                  with its private key, or a PEM certificate (private key
                                  in the same file or given with --tls-key).
@@ -303,23 +302,26 @@ static void PrintUsage()
                                  providing the file.
           --help, -h             Show this help message
 
-        Prerequisites:
-          - Without --tls: SQL Server with Force Encryption = No and a client using
-            Encrypt=false (encrypted traffic cannot be decoded in this mode).
-          - With --tls: the client must trust the proxy certificate, e.g. connect with
-            TrustServerCertificate=true. Logs and dump files then contain decrypted
-            traffic, including credentials sent in Login7 packets.
+        Views for live traffic and offline replay:
+          tree       Packet headers, message-relative token offsets and row previews
+          timeline   One summary line per TDS packet, plus optional hex output
+          exchange   SQL, parameters and results with request labels when available
+
+        Encryption:
+          Without --tls the proxy forwards encrypted sessions and decodes only
+          plaintext TDS. Encrypt=false can still use TLS during login.
+          With --tls use --server-cert or --server-cert-sha256 to pin SQL Server.
+          Configure the client to trust or pin the proxy certificate. Encrypt=Strict
+          requires TDS 8.0 and ignores TrustServerCertificate.
+          Protect logs and dumps. They can contain credentials and query results.
+          Offline replay cannot decrypt captured TLS records.
 
         Examples:
-          TDSAnalyzer --server sqlserver.local
-          TDSAnalyzer --listen-port 14330 --server 192.168.1.10 --server-port 1433
-          TDSAnalyzer --server sqlserver.local --verbose
-          TDSAnalyzer --server sqlserver.local --dump capture.tdscap
-          TDSAnalyzer --server sqlserver.local --tls --server-cert sql-cert.cer --verbose
-          TDSAnalyzer --server sqlserver.local --tls --tls-cert proxy.pfx --tls-cert-password secret
-          TDSAnalyzer --read capture.tdscap --verbose
-          TDSAnalyzer --read traffic.pcapng --server-port 1433 --verbose
-          TDSAnalyzer --read traffic.pcapng --server-port 1433 --log translated.txt
+          TDSAnalyzer --loopback --server 127.0.0.1 --dump capture --log capture
+          TDSAnalyzer --loopback --tls --server-cert server.pem --tls-export-cert proxy.pem
+          TDSAnalyzer --read capture_001.tdscap --format tree
+          TDSAnalyzer --read capture_001.tdscap --format timeline
+          TDSAnalyzer --read traffic.pcapng --server-port 1433 --format exchange --log traffic.txt
         """);
 }
 

@@ -1,210 +1,109 @@
 # TDSAnalyzer
 
-A **TDS (Tabular Data Stream) packet inspection utility** that acts as a TCP proxy between a TDS client and a SQL Server instance. It captures TDS packets and displays them in human-readable form in real time — ideal for **TDS driver developers** who need to debug protocol-level behaviour. Encrypted connections are supported with `--tls` (see [TLS interception](#tls-interception)).
+Inspect SQL Server Tabular Data Stream (TDS) traffic in a live TCP proxy or replay a capture offline. Use the [protocol tree](#output-formats) for token offsets and values, the timeline for a quick scan, or the exchange view to follow a query and its results.
 
-```
-┌────────┐   Plaintext TDS    ┌──────────────┐  Plaintext TDS  ┌─────────────┐
-│ Client │ ─────────────────► │ TDSAnalyzer  │ ──────────────► │ SQL Server  │
-│ Encrypt│ ◄───────────────── │   (Proxy)    │ ◄────────────── │ On-Prem     │
-│ = false│                    │              │                 │ Force Enc   │
-└────────┘                    │👁 FULL VIEW  │                 │ = No        │
-                              └──────────────┘                 └─────────────┘
+## What the proxy can see
 
-With --tls:   Client ══TLS══► TDSAnalyzer (decrypts, logs) ══TLS══► SQL Server
-```
-
----
-
-## Target Audience
-
-TDS driver developers who want to:
-- Inspect raw TDS wire traffic in real time without modifying the client or server.
-- Debug protocol handshakes, query execution, result sets, and error handling.
-- Capture packet dumps for offline analysis.
-
----
-
-## Prerequisites
-
-| Requirement | Details |
-|---|---|
-| SQL Server | Without `--tls`: instance with **Force Encryption = No** (SQL Server Configuration Manager → Protocols → Flags). With `--tls`: any instance, including self-signed certificates |
-| Client | Without `--tls`: `Encrypt=false`. With `--tls`: `Encrypt=true;TrustServerCertificate=true` (or a certificate trusted by the client, see `--tls-cert`) |
-| .NET SDK | [.NET 8](https://dotnet.microsoft.com/download/dotnet/8.0) or later |
-
-> **Note:** Without `--tls`, encrypted traffic is passed through untouched and only the TLS records are summarised. Azure SQL Database has not been tested.
-
----
-
-## TLS interception
-
-`--tls` makes the proxy a TLS man-in-the-middle so encrypted connections can be decoded. It terminates the client's TLS session with its own certificate and opens a separate TLS session to SQL Server; everything in between is decoded, logged and dumped as plaintext TDS (all existing outputs and `--read` work unchanged).
-
-```bash
-# SQL Server has a self-signed certificate; pin it so the proxy only talks to that server
-dotnet run -- --server sqlserver.local --tls --server-cert sql-cert.cer --verbose --dump capture --log capture
-```
-```
-Server=localhost,11433;Integrated Security=SSPI;Encrypt=true;TrustServerCertificate=true;
+```mermaid
+flowchart LR
+    C["SQL client"] <-->|"TCP 11433"| P["TDSAnalyzer"]
+    P <-->|"TCP 1433"| S["SQL Server"]
+    P --> D["Live output"]
+    P -.-> F["Optional .tdscap dump"]
+    F --> R["Offline replay"]
+    N["PCAP or PCAPNG"] --> R
 ```
 
-- The mode follows the server's PreLogin `ENCRYPTION` value: whole-session TLS (`ENCRYPT_ON`/`ENCRYPT_REQ`), login-only TLS (`ENCRYPT_OFF`, only Login7 is encrypted), or plaintext (`ENCRYPT_NOT_SUP`). TDS 8.0 strict mode (`Encrypt=Strict`, TLS-first with ALPN `tds/8.0`) is also handled.
-- `--server-cert` / `--server-cert-sha256` are a **pin**, not a decryption key: a public certificate alone cannot decrypt TLS traffic. The proxy rejects any server that presents a different certificate. Without a pin the proxy accepts any server certificate and logs its SHA-256 thumbprint.
-- Clients must trust the proxy certificate. `TrustServerCertificate=true` does this; otherwise give the proxy a certificate the client trusts with `--tls-cert` (strict mode always requires a trusted certificate).
-- TDS 7.x legs use TLS 1.2 only; strict mode negotiates TLS 1.2/1.3.
-- **Logs and dumps contain decrypted traffic, including credentials in Login7 packets.** Protect them accordingly.
+The diagram shows default ports. Visibility depends on the negotiated encryption mode.
 
-### Certificate options
+| Connection | Default forwarding | Live interception with `--tls` |
+|---|---|---|
+| Plaintext | TDS messages | TDS messages |
+| Login-only TLS | Opaque encrypted login, then plaintext TDS | Decrypted login, then plaintext TDS |
+| Full-session TLS after PRELOGIN | PRELOGIN and opaque TLS records | PRELOGIN and decrypted TDS |
+| Strict TLS before PRELOGIN | Opaque TLS records | Decrypted TDS including PRELOGIN |
 
-All certificate options are cross-platform (Windows, Linux, macOS) and take files; there is no Windows certificate-store option.
+## How to build
 
-| Option | Purpose |
-|--------|---------|
-| `--tls-cert <file>` | Certificate presented to clients: PKCS#12 (`.pfx`/`.p12`, with private key) or PEM (private key in the same file or via `--tls-key`). Default: generated self-signed certificate (SANs: `localhost`, loopback, machine name, `--server`) |
-| `--tls-key <file>` | PEM private key (PKCS#8, PKCS#1 or encrypted PKCS#8) for a PEM `--tls-cert` |
-| `--tls-cert-password <pw>` | Password for a PKCS#12 `--tls-cert`, an encrypted PEM key, or a `.pfx`/`.p12` `--tls-export-cert`. Prefer the environment variable `TDSANALYZER_TLS_CERT_PASSWORD`, which keeps it out of the process list and shell history |
-| `--tls-export-cert <file>` | Write the proxy certificate: `.pfx`/`.p12` = PKCS#12 with private key (reuse it later with `--tls-cert`, so the certificate stays stable across runs); any other extension = public certificate as PEM (give it to clients to trust) |
-| `--server-cert <file>` | SQL Server public certificate (DER or PEM) to pin |
-| `--server-cert-sha256 <hex>` | Pin by SHA-256 hash (64 hex digits, `:` `-` or spaces allowed) instead of providing the file |
+Install the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0). Run the following commands from the repository root. The CLI has no external package dependencies.
 
-```bash
-# Generate once, reuse and share with clients
-dotnet run -- --server sqlserver.local --tls --tls-export-cert proxy.pfx --tls-cert-password s3cret
-dotnet run -- --server sqlserver.local --tls --tls-cert proxy.pfx --tls-cert-password s3cret
-
-# PEM certificate and key (e.g. from openssl / Let's Encrypt), password via environment
-export TDSANALYZER_TLS_CERT_PASSWORD=s3cret
-dotnet run -- --server sqlserver.local --tls --tls-cert fullchain.pem --tls-key privkey.pem
-
-# Pin the SQL Server certificate by hash (SHA-256 of the DER certificate)
-dotnet run -- --server sqlserver.local --tls --server-cert-sha256 DC:54:D1:...:2B:CF
+```sh
+dotnet build TDSAnalyzer.csproj -c Release
+dotnet run -- --help
 ```
 
-Strict mode (`Encrypt=Strict`) ignores `TrustServerCertificate`, so the client must be told to trust the proxy certificate. With Microsoft.Data.SqlClient (verified with 7.1.2) export the proxy's public certificate and point the client at it; no trust-store changes are needed. The generated certificate is new on every start, and the export is rewritten each time:
+To publish a self-contained executable, choose the target platform.
 
-```bash
-dotnet run -- --server sqlserver.local --tls --tls-export-cert proxy.pem --server-cert sql-cert.cer
-```
-```
-Server=localhost,11433;Integrated Security=SSPI;Encrypt=Strict;ServerCertificate=proxy.pem;
-```
-
-`--tls-cert`, `--tls-key`, `--tls-cert-password`, `--tls-export-cert`, `--server-cert` and `--server-cert-sha256` require `--tls`. `--server-cert` and `--server-cert-sha256` are mutually exclusive.
-
----
-
-## How to Build
-
-```bash
-dotnet build
-```
-
-Or publish a self-contained executable:
-
-```bash
+```sh
 dotnet publish TDSAnalyzer.csproj -c Release -r linux-x64 --self-contained
 dotnet publish TDSAnalyzer.csproj -c Release -r win-x64 --self-contained
 ```
 
----
+## How to run
 
-## How to Run
+### Live proxy
 
-```
-TDSAnalyzer [options]
+For a local SQL Server listening on TCP port 1433, start the proxy in a terminal.
 
-Options:
-  --listen-port <port>   Port to listen on (default: 11433)
-  --server <host>        Target SQL Server hostname or IP (default: localhost)
-  --server-port <port>   Target SQL Server port (default: 1433)
-  --format <view>        tree (default), timeline or exchange
-  --loopback             Restrict proxy to IPv4 loopback
-  --verbose, -v          Compatibility flag
-  --hex                  Show hex dump of each packet payload
-  --dump <filepath>      Write per-connection binary dumps (e.g. capture_001.tdscap)
-  --log <filepath>       Write human-readable logs.
-                          - Proxy mode: per-connection files (e.g. capture_001.txt).
-                          - --read on .tdscap: combined output to the given file.
-                          - --read on .pcap/.pcapng: combined output to the given
-                            file AND a per-connection file (capture_001.txt,
-                            capture_002.txt, ...) for each TDS conversation.
-                         All output is also echoed to the console.
-  --passthrough          Pure proxy mode: forward bytes as-is, parse on the side
-  --tls                  Intercept TLS (proxy mode only): terminate the client's TLS
-                         with the proxy certificate, open a separate TLS session to
-                         SQL Server and decode the traffic as plaintext TDS
-  --tls-cert <file>      Certificate presented to clients: PKCS#12 (.pfx/.p12) with
-                         private key, or PEM (key in the same file or via --tls-key)
-                         (default: generated self-signed certificate)
-  --tls-key <file>       PEM private key for a PEM --tls-cert
-  --tls-cert-password <password>
-                         Password for the --tls-cert PKCS#12 file, an encrypted PEM key
-                         or a .pfx/.p12 --tls-export-cert
-                         (or env var TDSANALYZER_TLS_CERT_PASSWORD)
-  --tls-export-cert <file>
-                         Write the proxy certificate: .pfx/.p12 = PKCS#12 with private
-                         key, otherwise public certificate as PEM
-  --server-cert <file>   SQL Server public certificate (DER or PEM); the proxy only
-                         accepts a server presenting exactly this certificate
-  --server-cert-sha256 <hex>
-                         Pin the SQL Server certificate by SHA-256 hash instead
-  --read <filepath>      Read a capture file offline (.tdscap, .pcap, or .pcapng).
-                         For pcap/pcapng files, use --server-port to identify the SQL side.
-  --help, -h             Show this help message
+```sh
+dotnet run -- --loopback --server 127.0.0.1 --dump capture --log capture
 ```
 
-### Examples
+Connect the client to the **proxy** on port 11433. For example, on a Windows development machine where SQL Server permits optional encryption, use this SqlClient connection string.
 
-```bash
-# Minimal – proxy to a local SQL Server
-dotnet run -- --server sqlserver.local
-
-# Custom listen port
-dotnet run -- --listen-port 14330 --server 192.168.1.10 --server-port 1433
-
-# Verbose mode (detailed token parsing)
-dotnet run -- --server sqlserver.local --verbose
-
-# Capture binary dumps + human-readable logs per connection
-dotnet run -- --server sqlserver.local --dump capture --log capture
-
-# Decode encrypted connections (client uses Encrypt=true;TrustServerCertificate=true)
-dotnet run -- --server sqlserver.local --tls --server-cert sql-cert.cer --verbose
-
-# Read a previously captured dump file offline
-dotnet run -- --read capture_001.tdscap --verbose
-
-# Read a Wireshark capture (auto-detected by magic bytes; supports .pcap and .pcapng).
-# Use --server-port to tell TDSAnalyzer which side of each TCP flow is SQL Server.
-dotnet run -- --read traffic.pcapng --server-port 1433 --verbose
-
-# Same as above, but also write a combined log to traffic.txt and one per-connection
-# file per TDS conversation (traffic_001.txt, traffic_002.txt, ...).
-dotnet run -- --read traffic.pcapng --server-port 1433 --verbose --log traffic.txt
+```text
+Server=tcp:127.0.0.1,11433;Database=master;Integrated Security=true;Encrypt=false;
 ```
 
-Then point your client at `localhost:11433` (or whatever `--listen-port` you chose) instead of the real SQL Server address:
+Run `SELECT 42 AS x` in the client. The first connection writes `capture_001.tdscap` and `capture_001.txt` in the working directory. Use fresh paths for each run. Stop the proxy with Ctrl+C.
 
-```
-Server=localhost,11433;Database=MyDb;User Id=sa;Password=Secret;Encrypt=false;
-```
+Without `--tls`, the proxy forwards traffic unchanged. It decodes plaintext and reports opaque TLS records. Even with `Encrypt=false`, SQL Server can protect the login or require encryption for the entire session. To see encrypted queries and responses, use [TLS interception](#tls-interception).
 
----
+**Protect the output.** SQL, parameters, result rows and authentication data can appear in captures, logs or console output. Use disposable data and keep these files out of Git. Use `--loopback` for local tests. The default listener binds to all IPv4 interfaces.
 
-## Output formats
+### Offline replay
 
-The default `--format tree` shows the packet header, token offsets in the assembled payload, row previews and completion status. `--format timeline` gives one line per packet. `--format exchange` groups SQL, parameters and results using a request label per connection and logical session. Apply the same flags to the proxy or to `--read`. `--verbose` remains accepted for existing scripts. `--hex` adds payload bytes. Use `--loopback` to restrict a local proxy to IPv4 loopback.
+Replay works without a running SQL Server. The reader detects PCAP and PCAPNG by file signature and otherwise expects a [TDSAnalyzer dump](#dump-file-format).
 
 ```sh
 dotnet run -- --read capture_001.tdscap
 dotnet run -- --read capture_001.tdscap --format timeline
-dotnet run -- --loopback --server localhost --tls --server-cert server.pem --format exchange
+dotnet run -- --read traffic.pcapng --server-port 1433 --format exchange --log traffic.txt
 ```
 
-**Protocol tree** (abbreviated)
+For network captures, set `--server-port` to the SQL side of the captured flow. The last command writes a combined log and separate files such as `traffic_001.txt`. Use a different path for the log and input. Offline replay cannot decrypt a previously encrypted capture. A dump recorded during live interception contains the plaintext TDS observed during interception.
+
+### Command reference
+
+| Option | Behavior |
+|---|---|
+| `--server <host>` | Upstream SQL Server host, default `localhost` |
+| `--server-port <port>` | Upstream port or SQL port for PCAP/PCAPNG, default `1433` |
+| `--listen-port <port>` | Proxy port, default `11433` |
+| `--loopback` | Bind to `127.0.0.1` only |
+| `--read <file>` | Read a `.tdscap`, `.pcap` or `.pcapng` file instead of starting the proxy |
+| `--format <view>` | `tree` (default), `timeline` or `exchange` |
+| `--hex` | Append packet payload bytes to the selected view |
+| `--verbose`, `-v` | Accepted for compatibility. Does not change the view or enable additional parsing |
+| `--dump <path>` | Write one binary dump per live connection |
+| `--log <path>` | Also write console output to per-connection logs in proxy mode, a combined log for dump replay, or both combined and per-connection logs for PCAP/PCAPNG |
+| `--tls` | Intercept TLS in the live proxy. See [certificate options](#certificate-options) |
+| `--help`, `-h` | Print usage and exit |
+
+## Output formats
+
+Use the same `--format` options for live and offline traffic. These examples show the same synthetic request and response replayed from a dump. The final file summary is omitted.
+
+### Protocol tree (default)
+
+`--format tree` shows packet headers, token sizes and offsets, row previews and completion status.
 
 ```text
-[05:30:00.000] #1 SERVER --> CLIENT  Tabular Result  1 row  41 B
+[05:30:00.000] #1 CLIENT --> SERVER  Q0001  SQL Batch  58 B
+  ├─ Header  0x01  0x01 (EOM)  SPID 0  Packet 1
+  │    SQL: SELECT 42 AS x
+  └─ End of message
+[05:30:00.001] #2 SERVER --> CLIENT  Q0001  Tabular Result  1 row  41 B
   ├─ Header  0x04  0x01 (EOM)  SPID 0  Packet 1
   │  +0000  14 B  Token: COLMETADATA (0x81) — 1 column(s): x (0x26 int)
   │  +000E  6 B  ROW
@@ -216,13 +115,20 @@ dotnet run -- --loopback --server localhost --tls --server-cert server.pem --for
   └─ End of message
 ```
 
-**Timeline**
+Packet length includes the eight-byte header. Token offsets are hexadecimal byte offsets in the assembled message body, starting at zero. For a multi-packet message the decoder reports tokens when it reaches end of message (EOM). A valid zero row count differs from `unavailable` when the DONE_COUNT flag is clear.
+
+### Timeline
+
+`--format timeline` summarizes each TDS packet on one line. It highlights SQL, RPCs, selected diagnostics and completion counts. Use the tree for full details. Adding `--hex` produces extra lines.
 
 ```text
-[05:30:00.000] #1 SERVER --> CLIENT  Tabular Result  1 row  41 B  DONE count=1
+[05:30:00.000] #1 CLIENT --> SERVER  Q0001  SQL Batch  58 B  SQL: SELECT 42 AS x
+[05:30:00.001] #2 SERVER --> CLIENT  Q0001  Tabular Result  1 row  41 B  DONE count=1
 ```
 
-**Exchange** (abbreviated)
+### Exchange
+
+`--format exchange` omits packet headers and token offsets so you can read the statement and its results together.
 
 ```text
 [05:30:00.000] #1 CLIENT --> SERVER  Q0001  SQL Batch
@@ -232,31 +138,74 @@ dotnet run -- --loopback --server localhost --tls --server-cert server.pem --for
     | int  |
     |------|
     | 42   |
+  Token: DONE (0xFD) | Status: 0x0010 (DONE_COUNT) | CurCmd: 0x00C1 | RowCount: 1
 ```
 
-Packet length includes the header. Token offsets start at zero within the assembled payload. A valid zero count differs from `unavailable` when DONE_COUNT is clear. Table previews show up to 20 rows at a time. Full captures can include secrets.
+`Q0001` is a local request label assigned per connection. The analyzer tracks requests separately for each MARS session (`SID`). A capture that starts mid-request can lack a label. Tree and exchange show up to 20 consecutive rows per table preview and shorten long cells.
+
+## TLS interception
+
+Use `--tls` on an authorized development connection. The proxy establishes separate TLS sessions with the client and SQL Server when encryption is negotiated. It can inspect the TDS bytes between them. This also exposes sensitive login data in dumps.
+
+```sh
+dotnet run -- --loopback --server 127.0.0.1 --tls --server-cert server.pem --tls-export-cert proxy.pem --format exchange
+```
+
+1. Obtain the SQL Server public certificate from a trusted source. `--server-cert server.pem` pins the upstream certificate. **Without a pin, the proxy accepts any server certificate.**
+2. The proxy exports its own public certificate to `proxy.pem`. Give the client access to that file. A generated certificate changes each time the proxy starts.
+3. Connect to the proxy with a client that supports certificate pinning. For example, use Microsoft.Data.SqlClient with the absolute path to the exported certificate on the client machine.
+
+```text
+Server=tcp:127.0.0.1,11433;Database=master;Integrated Security=true;Encrypt=Strict;ServerCertificate=C:\tds\proxy.pem;
+```
+
+| Client setting | What to expect |
+|---|---|
+| `Encrypt=False` | With TDS 7.x and login-only encryption, TLS ends after LOGIN7. Server policy can require full encryption |
+| `Encrypt=True` | TDS 7.x starts with PRELOGIN. The proxy uses TLS 1.2 for the negotiated TLS connections |
+| `Encrypt=Strict` | Requires a TDS 8.0 endpoint. TLS starts before PRELOGIN with ALPN `tds/8.0`. The platform negotiates the TLS version |
+
+For mandatory encryption, use a proxy certificate the client trusts or pin it with a compatible driver. `TrustServerCertificate=true` bypasses certificate validation in non-strict modes and cannot bypass strict validation. See [SqlClient encryption and certificate validation](https://learn.microsoft.com/en-us/sql/connect/ado-net/encryption-and-certificate-validation). Azure SQL Database is outside the current test matrix.
+
+### Certificate options
+
+These options apply to the live proxy with `--tls`. Choose at most one upstream pin. The CLI uses files and does not change the system trust store.
+
+| Option | Purpose |
+|---|---|
+| `--server-cert <file>` | Pin SQL Server's public certificate in DER or PEM format |
+| `--server-cert-sha256 <hex>` | Pin the SHA-256 digest of the DER certificate. Use 64 hex digits with optional colons, hyphens or spaces |
+| `--tls-cert <file>` | Present a PKCS#12 file (`.pfx` or `.p12`) with private key or a PEM certificate with embedded or separate key. By default the proxy generates a self-signed certificate |
+| `--tls-key <file>` | Supply a separate PEM private key with `--tls-cert` |
+| `--tls-cert-password <password>` | Password for a PKCS#12 file or encrypted PEM key. Prefer `TDSANALYZER_TLS_CERT_PASSWORD` to avoid recording the password in command history |
+| `--tls-export-cert <file>` | A `.pfx` or `.p12` export includes the private key. Other extensions export only the public certificate as PEM |
+
+To reuse the same proxy identity across restarts, set `TDSANALYZER_TLS_CERT_PASSWORD` securely, run the first command once, then stop the proxy and use the second command on later starts. Keep the PFX private. Distribute only the public PEM to clients.
+
+```sh
+dotnet run -- --loopback --tls --server-cert server.pem --tls-export-cert proxy.pfx
+dotnet run -- --loopback --tls --server-cert server.pem --tls-cert proxy.pfx --tls-export-cert proxy.pem
+```
 
 ## Testing and development
 
 ```sh
-dotnet test tests/Unit -c Release
+dotnet build TDSAnalyzer.sln -c Release
+dotnet test tests/Unit -c Release --no-build
 ```
 
-The executable uses the .NET 8 runtime only. Test projects have independent package references. See [TESTING.md](TESTING.md) for the 24-token inventory and the SQL Server matrix. PRs exercise SQL Server 2025 in a disposable container. Extended JDBC and version checks run on demand. See [CONTRIBUTING.md](CONTRIBUTING.md) for a typed test example. [ARCHITECTURE.md](ARCHITECTURE.md) describes the decoder, TLS forwarding and known limits.
+Pull requests run offline tests on Windows and Linux and SqlClient regressions against a disposable SQL Server 2025 container. Additional SQL Server versions and JDBC run on demand. See [TESTING.md](TESTING.md) for the 24-token inventory, local setup and CI matrix, [CONTRIBUTING.md](CONTRIBUTING.md) for typed test examples and [ARCHITECTURE.md](ARCHITECTURE.md) for the decoder and its limits.
 
+## Dump file format
 
-## Dump File Format
-
-When `--dump <filepath>` is used, each stream read is written as:
+A `.tdscap` file contains consecutive records for one connection. Each record corresponds to one stream read. A read can contain part of a packet or several packets.
 
 | Field | Size | Description |
 |---|---|---|
-| Timestamp | 8 bytes | Unix time in milliseconds (big-endian) |
-| Direction | 1 byte | `0x00` = Client→Server, `0x01` = Server→Client |
-| Length | 4 bytes | Chunk length in bytes (big-endian) |
-| Raw bytes | `Length` bytes | Stream chunk, possibly partial or multiple packets |
-
----
+| Timestamp | 8 bytes | Unix time in milliseconds, big-endian |
+| Direction | 1 byte | `0x00` client to server or `0x01` server to client |
+| Length | 4 bytes | Chunk length in bytes, big-endian |
+| Raw bytes | Length bytes | Bytes forwarded by the proxy, including plaintext when intercepted |
 
 ## License
 
