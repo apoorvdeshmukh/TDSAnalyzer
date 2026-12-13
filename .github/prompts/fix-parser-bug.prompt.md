@@ -46,3 +46,5 @@ After fixing, re-run with `--verbose --dump capture --log capture` and verify:
 - No `0x00 (unrecognized)` tokens in the output
 - Token sequence matches expected server behavior (COLMETADATA → ROW* → DONE)
 - All parameters and values display correctly
+
+Before editing, reduce the issue to a safe fixture in tests/Unit. Verify token offsets and a following sentinel. Test all byte splits for framing issues. Check SID and direction for MARS. Run dotnet test tests/Unit and the opt-in E2E suite when SQL Server interaction matters. Follow TESTING.md. Never commit real dumps or authentication.
