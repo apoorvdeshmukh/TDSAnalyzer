@@ -16,9 +16,11 @@ public enum Token : byte
 
 internal static class Wire
 {
+    internal const uint Tds71 = 0x71000001;
+
     internal static byte[] Packet(byte[] body, byte type = 4, byte status = 1, byte id = 1)
     {
-        byte[] data = [type, status, 0, 0, 0, 0, id, 0, ..body];
+        byte[] data = [type, status, 0, 0, 0, 0, id, 0, .. body];
         BinaryPrimitives.WriteUInt16BigEndian(data.AsSpan(2), checked((ushort)data.Length));
         return data;
     }
@@ -50,7 +52,7 @@ internal static class Wire
     });
 
     internal static byte[] Batch(string sql, bool reset) =>
-        Packet([..Headers(), ..Encoding.Unicode.GetBytes(sql)], type: 1, status: reset ? (byte)9 : (byte)1);
+        Packet([.. Headers(), .. Encoding.Unicode.GetBytes(sql)], type: 1, status: reset ? (byte)9 : (byte)1);
     internal static byte[] Attention() => Packet([], type: 6);
 
     internal static void Column(this BinaryWriter w, string name, byte[] type, ushort flags = 1)
@@ -203,7 +205,7 @@ internal sealed class TdsMessageBuilder
 
 internal sealed class TdsRpcBuilder
 {
-    private readonly List<byte> body = [..Wire.Headers()];
+    private readonly List<byte> body = [.. Wire.Headers()];
 
     internal TdsRpcBuilder Call(string procedure)
     {

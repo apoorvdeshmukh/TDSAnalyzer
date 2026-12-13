@@ -95,9 +95,9 @@ internal sealed record SqlValue(byte[] TypeInfo, byte[] Data, bool IsNull = fals
 
     private static byte[] LowBytes(long number, int width) => Bytes(w => w.Write(number))[..width];
 
-    internal static SqlValue Time(TimeOnly time) => new([0x29, 7], [5, ..LowBytes(time.Ticks, 5)]);
+    internal static SqlValue Time(TimeOnly time) => new([0x29, 7], [5, .. LowBytes(time.Ticks, 5)]);
     internal static SqlValue DateTime2(DateTime date) => new([0x2A, 7],
-        [8, ..LowBytes(date.TimeOfDay.Ticks, 5), ..LowBytes(DateOnly.FromDateTime(date).DayNumber, 3)]);
+        [8, .. LowBytes(date.TimeOfDay.Ticks, 5), .. LowBytes(DateOnly.FromDateTime(date).DayNumber, 3)]);
     internal static SqlValue Offset(DateTimeOffset date) => new([0x2B, 0],
         [8, ..LowBytes((long)date.UtcDateTime.TimeOfDay.TotalSeconds, 3),
             ..LowBytes(DateOnly.FromDateTime(date.UtcDateTime).DayNumber, 3),
