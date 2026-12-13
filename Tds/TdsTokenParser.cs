@@ -84,7 +84,7 @@ public static class TdsTokenType
     /// Determines the token length class based on the MS-TDS token type byte encoding.
     /// Token body sizes:
     ///   - Fixed 4-byte: OFFSET, RETURNSTATUS
-    ///   - Fixed 8-byte: DONE, DONEPROC, DONEINPROC, PROCID (legacy 4-byte DBID + 4-byte PROCID)
+    ///   - Fixed 8-byte: PROCID (legacy 4-byte DBID + 4-byte PROCID)
     ///   - Variable-length with 2-byte unsigned short prefix: most metadata/info tokens
     ///   - Special tokens (COLMETADATA, ROW, NBCROW, etc.) that need custom/context-dependent parsing
     /// </summary>
@@ -92,7 +92,7 @@ public static class TdsTokenType
         token switch
         {
             // Fixed-length tokens (known fixed sizes)
-            Done or DoneProc or DoneInProc => TokenLengthClass.Fixed8,
+            Done or DoneProc or DoneInProc or ReturnValue or AltMetadata => TokenLengthClass.Special,
             Offset => TokenLengthClass.Fixed4,
             ReturnStatus => TokenLengthClass.Fixed4,
             ProcId => TokenLengthClass.Fixed8,
@@ -106,11 +106,12 @@ public static class TdsTokenType
             DataClassification => TokenLengthClass.Special,
 
             // Variable-length tokens with 2-byte unsigned short length prefix
-            AltMetadata or ColName or ColFmt or ResColSrcs
+            ColName or ColFmt or ResColSrcs
             or TabName or ColInfo or AltName or AltFmt
-            or Order or Error or Info or ReturnValue
+            or Order or Error or Info
             or LoginAck or AltControl or EnvChange
-            or SessionState or Sspi or FedAuthInfo => TokenLengthClass.UShortLength,
+            or Sspi => TokenLengthClass.UShortLength,
+            SessionState or FedAuthInfo => TokenLengthClass.UIntLength,
 
             // Unknown token — cannot determine length
             _ => TokenLengthClass.Unknown
@@ -126,6 +127,7 @@ public enum TokenLengthClass
     Fixed8,
     /// <summary>Body length given by a 2-byte unsigned short prefix.</summary>
     UShortLength,
+    UIntLength,
     /// <summary>Token with a complex/special body structure that needs custom parsing.</summary>
     Special,
     /// <summary>Unknown token — length cannot be determined.</summary>
@@ -167,15 +169,22 @@ public static class TdsTokenParser
     /// human-readable descriptions of each token found.
     /// Tracks COLMETADATA to decode ROW/NBCROW tokens and format result sets.
     /// </summary>
-    public static IEnumerable<string> ParseTabularResult(byte[] payload, int offset, int length)
+    public static IEnumerable<string> ParseTabularResult(byte[] payload, int offset, int length, TdsSession? session = null)
     {
         int end = offset + length;
         int pos = offset;
         List<ColumnInfo>? currentColumns = null;
+        Dictionary<ushort, List<ColumnInfo>>? alternates = null;
+        int classificationVersion = session?.ClassificationVersion ?? 0;
         List<string?[]> pendingRows = new();
 
         while (pos < end)
         {
+            int detailIndex = session?.DetailCount ?? 0;
+            int tokenStart = pos;
+            List<ColumnInfo>? alternate = null;
+            string?[]? row = null;
+            ulong? validCount = null;
             byte token = payload[pos];
             pos++;
 
@@ -197,30 +206,25 @@ public static class TdsTokenParser
                         pendingRows.Clear();
                     }
 
-                    if (pos + 12 <= end)
+                    int width = session?.Legacy == true ? 8 : 12;
+                    if ((session?.Version ?? 0) == 0 && end - pos >= 17 &&
+                        payload[pos + 8] >= 0xFD && payload[pos + 12] < 0x78)
                     {
-                        ushort status = (ushort)(payload[pos] | (payload[pos + 1] << 8));
-                        ushort curCmd = (ushort)(payload[pos + 2] | (payload[pos + 3] << 8));
-                        // DoneRowCount is 8 bytes in TDS 7.2+
-                        long rowCount = BitConverter.ToInt64(payload, pos + 4);
-                        yield return $"  Token: {tokenName} (0x{token:X2}) | Status: 0x{status:X4} ({DescribeDoneStatus(status)}) | CurCmd: 0x{curCmd:X4} | RowCount: {rowCount}";
-                        pos += 12;
-                    }
-                    else if (pos + 8 <= end)
-                    {
-                        // Fallback for older TDS versions with 4-byte rowcount
-                        ushort status = (ushort)(payload[pos] | (payload[pos + 1] << 8));
-                        ushort curCmd = (ushort)(payload[pos + 2] | (payload[pos + 3] << 8));
-                        long rowCount = (uint)(payload[pos + 4] | (payload[pos + 5] << 8)
-                            | (payload[pos + 6] << 16) | (payload[pos + 7] << 24));
-                        yield return $"  Token: {tokenName} (0x{token:X2}) | Status: 0x{status:X4} ({DescribeDoneStatus(status)}) | CurCmd: 0x{curCmd:X4} | RowCount: {rowCount}";
-                        pos += 8;
-                    }
-                    else
-                    {
-                        yield return $"  Token: {tokenName} (0x{token:X2}) [truncated]";
+                        yield return $"  Token: {tokenName} [ambiguous DONE width without LOGINACK]";
                         yield break;
                     }
+                    if (end - pos < width)
+                    {
+                        yield return $"  Token: {tokenName} [truncated or missing version]";
+                        yield break;
+                    }
+                    ushort status = BitConverter.ToUInt16(payload, pos);
+                    ushort curCmd = BitConverter.ToUInt16(payload, pos + 2);
+                    ulong raw = width == 8 ? BitConverter.ToUInt32(payload, pos + 4) : BitConverter.ToUInt64(payload, pos + 4);
+                    if ((status & 0x10) != 0) validCount = raw;
+                    var count = validCount?.ToString() ?? "unavailable";
+                    yield return $"  Token: {tokenName} (0x{token:X2}) | Status: 0x{status:X4} ({DescribeDoneStatus(status)}) | CurCmd: 0x{curCmd:X4} | RowCount: {count}";
+                    pos += width;
                     break;
                 }
 
@@ -264,9 +268,10 @@ public static class TdsTokenParser
                 case TdsTokenType.Info:
                 {
                     if (pos + 2 > end) { yield return $"  Token: {tokenName} (0x{token:X2}) [truncated]"; yield break; }
-                    ushort tokenLen = (ushort)(payload[pos] | (payload[pos + 1] << 8));
+                    ushort tokenLen = BitConverter.ToUInt16(payload, pos);
                     pos += 2;
-                    if (pos + tokenLen > end) { yield return $"  Token: {tokenName} (0x{token:X2}) [truncated]"; yield break; }
+                    if (tokenLen > end - pos) { yield return $"  Token: {tokenName} [truncated]"; yield break; }
+
 
                     // number (4), state (1), class/severity (1) = 6 bytes, then message as US_VARCHAR
                     if (tokenLen >= 6)
@@ -300,8 +305,9 @@ public static class TdsTokenParser
                 case TdsTokenType.EnvChange:
                 {
                     if (pos + 2 > end) { yield return $"  Token: {tokenName} (0x{token:X2}) [truncated]"; yield break; }
-                    ushort tokenLen = (ushort)(payload[pos] | (payload[pos + 1] << 8));
+                    ushort tokenLen = BitConverter.ToUInt16(payload, pos);
                     pos += 2;
+                    if (tokenLen > end - pos) { yield return $"  Token: {tokenName} [truncated]"; yield break; }
                     int bodyEnd = Math.Min(pos + tokenLen, end);
                     byte changeType = pos < bodyEnd ? payload[pos] : (byte)0;
                     string changeDesc = GetEnvChangeDescription(changeType);
@@ -317,13 +323,15 @@ public static class TdsTokenParser
                 case TdsTokenType.LoginAck:
                 {
                     if (pos + 2 > end) { yield return $"  Token: {tokenName} (0x{token:X2}) [truncated]"; yield break; }
-                    ushort tokenLen = (ushort)(payload[pos] | (payload[pos + 1] << 8));
+                    ushort tokenLen = BitConverter.ToUInt16(payload, pos);
                     pos += 2;
+                    if (tokenLen > end - pos) { yield return $"  Token: {tokenName} [truncated]"; yield break; }
 
                     if (tokenLen >= 10 && pos + tokenLen <= end)
                     {
                         byte iface = payload[pos];
                         uint tdsVersion = (uint)((payload[pos + 1] << 24) | (payload[pos + 2] << 16) | (payload[pos + 3] << 8) | payload[pos + 4]);
+                        if (session != null) { session.Version = tdsVersion; session.HasCek = false; }
                         byte progNameLen = payload[pos + 5];
                         string progName = string.Empty;
                         int progNameByteLen = progNameLen * 2;
@@ -410,8 +418,9 @@ public static class TdsTokenParser
                 case TdsTokenType.Order:
                 {
                     if (pos + 2 > end) { yield return $"  Token: {tokenName} (0x{token:X2}) [truncated]"; yield break; }
-                    ushort tokenLen = (ushort)(payload[pos] | (payload[pos + 1] << 8));
+                    ushort tokenLen = BitConverter.ToUInt16(payload, pos);
                     pos += 2;
+                    if (tokenLen > end - pos) { yield return $"  Token: {tokenName} [truncated]"; yield break; }
 
                     // Each ColNum is a 2-byte 1-based ordinal into the most
                     // recent COLMETADATA. Spec: MS-TDS §2.2.7.18.
@@ -445,14 +454,14 @@ public static class TdsTokenParser
                 case TdsTokenType.FeatureExtAck:
                 {
                     yield return $"  Token: {tokenName} (0x{token:X2}) — feature extension acknowledgement";
+                    bool terminated = false;
                     // Each feature: 1 byte FeatureId + 4 bytes DataLen + DataLen bytes
                     // Terminated by FeatureId = 0xFF
                     while (pos < end)
                     {
                         byte featureId = payload[pos];
                         pos++;
-                        if (featureId == 0xFF)
-                            break;
+                        if (featureId == 0xFF) { terminated = true; break; }
                         if (pos + 4 > end)
                         {
                             yield return $"    Feature: 0x{featureId:X2} [truncated]";
@@ -461,12 +470,20 @@ public static class TdsTokenParser
                         uint dataLen = (uint)(payload[pos] | (payload[pos + 1] << 8) | (payload[pos + 2] << 16) | (payload[pos + 3] << 24));
                         pos += 4;
                         string featureName = GetFeatureIdName(featureId);
-                        int dataEnd = Math.Min(pos + (int)dataLen, end);
+                        if (dataLen > end - pos) { yield return "  [truncated feature data]"; yield break; }
+                        if (featureId == 9 && dataLen > 0)
+                        {
+                            classificationVersion = payload[pos];
+                            if (session != null) session.ClassificationVersion = classificationVersion;
+                        }
+                        if (featureId == 4 && session != null) session.HasCek = true;
+                        int dataEnd = pos + (int)dataLen;
                         string featureDetail = TryFormatFeatureExtAckData(featureId, payload, pos, dataEnd);
                         string detailSuffix = string.IsNullOrEmpty(featureDetail) ? "" : $" | {featureDetail}";
                         yield return $"    Feature: {featureName} (0x{featureId:X2}) | DataLength: {dataLen}{detailSuffix}";
                         pos += (int)dataLen;
                     }
+                    if (!terminated) { yield return "  [truncated feature list]"; yield break; }
                     break;
                 }
 
@@ -477,6 +494,7 @@ public static class TdsTokenParser
                     uint tokenLen = (uint)(payload[pos] | (payload[pos + 1] << 8) | (payload[pos + 2] << 16) | (payload[pos + 3] << 24));
                     pos += 4;
                     yield return $"  Token: {tokenName} (0x{token:X2}) | Length: {tokenLen}";
+                    if (tokenLen > end - pos) { yield return "  [truncated token]"; yield break; }
                     pos += (int)tokenLen;
                     break;
                 }
@@ -488,6 +506,7 @@ public static class TdsTokenParser
                     uint tokenLen = (uint)(payload[pos] | (payload[pos + 1] << 8) | (payload[pos + 2] << 16) | (payload[pos + 3] << 24));
                     pos += 4;
                     yield return $"  Token: {tokenName} (0x{token:X2}) — federated auth info | Length: {tokenLen}";
+                    if (tokenLen > end - pos) { yield return "  [truncated token]"; yield break; }
                     pos += (int)tokenLen;
                     break;
                 }
@@ -496,8 +515,9 @@ public static class TdsTokenParser
                 case TdsTokenType.Sspi:
                 {
                     if (pos + 2 > end) { yield return $"  Token: {tokenName} (0x{token:X2}) [truncated]"; yield break; }
-                    ushort tokenLen = (ushort)(payload[pos] | (payload[pos + 1] << 8));
+                    ushort tokenLen = BitConverter.ToUInt16(payload, pos);
                     pos += 2;
+                    if (tokenLen > end - pos) { yield return $"  Token: {tokenName} [truncated]"; yield break; }
                     yield return $"  Token: {tokenName} (0x{token:X2}) — SSPI data | Length: {tokenLen}";
                     pos += tokenLen;
                     break;
@@ -506,6 +526,7 @@ public static class TdsTokenParser
                 // ── COLMETADATA (special complex structure) ─────────────────
                 case TdsTokenType.ColMetadata:
                 {
+                    alternates = null;
                     // Flush any pending result set from a previous COLMETADATA
                     if (currentColumns is not null && pendingRows.Count > 0)
                     {
@@ -525,16 +546,12 @@ public static class TdsTokenParser
                     else
                     {
                         // pos points at colCount; ParseColMetadata reads from there
-                        var (columns, bytesConsumed) = TdsColumnParser.ParseColMetadata(payload, pos, end);
+                        var (columns, bytesConsumed) = TdsColumnParser.ParseColMetadata(payload, pos, end, session?.HasCek);
                         pos += bytesConsumed;
+                        if (columns.Count != colCount) throw new InvalidDataException("Incomplete COLMETADATA");
                         currentColumns = columns;
 
-                        var colDescs = columns.Select(c =>
-                            c.TypeByte == 0xF5 ? $"{c.Name} (0x{c.TypeByte:X2} {c.TypeName})"
-                            : c.Precision > 0 ? $"{c.Name} (0x{c.TypeByte:X2} {c.TypeName}({c.Precision},{c.Scale}))"
-                            : c.MaxLength > 0 && c.MaxLength != 0xFFFF ? $"{c.Name} (0x{c.TypeByte:X2} {c.TypeName}({c.MaxLength}))"
-                            : (c.MaxLength == 0xFFFF || c.MaxLength == -1) && c.TypeByte != 0xF4 ? $"{c.Name} (0x{c.TypeByte:X2} {c.TypeName}(max))"
-                            : $"{c.Name} (0x{c.TypeByte:X2} {c.TypeName})");
+                        var colDescs = columns.Select(c => $"{c.Name} (0x{c.TypeByte:X2} {c.SqlType})");
                         yield return $"  Token: {tokenName} (0x{token:X2}) — {colCount} column(s): {string.Join(", ", colDescs)}";
                     }
                     break;
@@ -543,19 +560,11 @@ public static class TdsTokenParser
                 // ── ROW / NBCROW / ALTROW (special — depends on preceding COLMETADATA) ──
                 case TdsTokenType.Row:
                 case TdsTokenType.NbcRow:
-                case TdsTokenType.AltRow:
                 {
                     if (currentColumns is null || currentColumns.Count == 0)
                     {
                         yield return $"  Token: {tokenName} (0x{token:X2}) — data row (no column metadata to decode)";
-                        // Cannot parse without column metadata context
-                        // Flush any pending rows
-                        if (currentColumns is not null && pendingRows.Count > 0)
-                        {
-                            foreach (var line in TdsColumnParser.FormatResultSetTable(currentColumns, pendingRows))
-                                yield return line;
-                            pendingRows.Clear();
-                        }
+                        // The next byte boundary cannot be inferred without metadata.
                         yield break;
                     }
 
@@ -563,18 +572,38 @@ public static class TdsTokenParser
                         ? TdsColumnParser.ReadNbcRow(payload, pos, end, currentColumns)
                         : TdsColumnParser.ReadRow(payload, pos, end, currentColumns);
                     pos += bytesConsumed2;
-                    pendingRows.Add(values);
+                    row = values;
+                    if (session?.Observe == null) pendingRows.Add(values);
                     break;
                 }
 
-                // ── DATACLASSIFICATION (special — complex nested structure) ──
-                case TdsTokenType.DataClassification:
+                case TdsTokenType.AltMetadata:
                 {
-                    // MS-TDS §2.2.7.4: no length prefix; remainder of stream cannot be
-                    // safely skipped without walking the entire structure.
-                    yield return $"  Token: {tokenName} (0x{token:X2}) — sensitivity classification data (not decoded; remainder of stream skipped)";
-                    yield break;
+                    if (currentColumns == null) { yield return "  [unsupported ALTMETADATA without COLMETADATA]"; yield break; }
+                    var (id, columns) = MetadataReader.Alternate(payload, ref pos, end);
+                    (alternates ??= new())[id] = columns;
+                    yield return $"  Token: ALTMETADATA | Id: {id} | Columns: {columns.Count}";
+                    break;
                 }
+                case TdsTokenType.AltRow:
+                {
+                    if (pos + 2 > end || alternates == null ||
+                        !alternates.TryGetValue(BitConverter.ToUInt16(payload, pos), out alternate))
+                    { yield return "  [unsupported ALTROW without metadata]"; yield break; }
+                    pos += 2;
+                    var (values, consumed) = TdsColumnParser.ReadRow(payload, pos, end, alternate);
+                    pos += consumed;
+                    row = values;
+                    if (session?.Observe == null)
+                        foreach (var line in TdsColumnParser.FormatResultSetTable(alternate, [values])) yield return line;
+                    break;
+                }
+                case TdsTokenType.DataClassification:
+                    if (classificationVersion is not (1 or 2))
+                    { yield return "  [unsupported DATACLASSIFICATION version]"; yield break; }
+                    string classification = MetadataReader.Classification(payload, ref pos, end, classificationVersion);
+                    yield return $"  Token: DATACLASSIFICATION | {classification}";
+                    break;
 
                 // ── All other variable-length tokens with 2-byte prefix ─────
                 default:
@@ -606,6 +635,8 @@ public static class TdsTokenParser
                     break;
                 }
             }
+            if (pos > end) { yield return $"  [truncated {tokenName}]"; yield break; }
+            session?.Observe?.Invoke(new(token, tokenStart - offset, pos - tokenStart, row, validCount, alternate ?? currentColumns, detailIndex));
         }
 
         // Flush any remaining rows at end of payload
@@ -614,6 +645,25 @@ public static class TdsTokenParser
             foreach (var line in TdsColumnParser.FormatResultSetTable(currentColumns, pendingRows))
                 yield return line;
         }
+    }
+
+    // Captures can start after LOGINACK. Accept ALL_HEADERS only if every nested
+    // header fits exactly, so a coincidental length cannot swallow RPC parameters.
+    private static int SkipHeaders(byte[] bytes, int offset, int length)
+    {
+        if (length < 4) return offset;
+        int total = BitConverter.ToInt32(bytes, offset);
+        if (total < 4 || total > length) return offset;
+        int cursor = offset + 4;
+        int end = offset + total;
+        while (cursor < end)
+        {
+            if (end - cursor < 6) return offset;
+            int size = BitConverter.ToInt32(bytes, cursor);
+            if (size < 6 || size > end - cursor) return offset;
+            cursor += size;
+        }
+        return cursor;
     }
 
     /// <summary>
@@ -628,16 +678,7 @@ public static class TdsTokenParser
         int pos = offset;
         int end = offset + length;
 
-        // TDS 7.2+: SQL Batch starts with ALL_HEADERS (4-byte TotalLength including itself).
-        // If the first 4 bytes look like a valid ALL_HEADERS length, skip past it.
-        if (length >= 4)
-        {
-            uint totalHeaderLength = (uint)(buffer[pos] | (buffer[pos + 1] << 8) | (buffer[pos + 2] << 16) | (buffer[pos + 3] << 24));
-            if (totalHeaderLength >= 4 && totalHeaderLength <= (uint)length)
-            {
-                pos += (int)totalHeaderLength;
-            }
-        }
+        pos = SkipHeaders(buffer, offset, length);
 
         int remaining = end - pos;
         if (remaining <= 0)
@@ -733,7 +774,7 @@ public static class TdsTokenParser
         if (intSecurity) yield return "    Authentication: Integrated (SSPI)";
 
         // FeatureExt — the Extension field (ibExtension/cbExtension) at pairBase+20
-        // If cbExtension > 0, it points to a 4-byte offset (relative to payload start) 
+        // If cbExtension > 0, it points to a 4-byte offset (relative to payload start)
         // that itself points to the FeatureExt data.
         // Per MS-TDS: ibExtension points to a DWORD (ibFeatureExtLong) followed by extension data.
         if (extLength > 0 && extOffset > 0)
@@ -750,8 +791,7 @@ public static class TdsTokenParser
                     {
                         byte featureId = payload[fePos];
                         fePos++;
-                        if (featureId == 0xFF)
-                            break;
+                        if (featureId == 0xFF) break;
                         if (fePos + 4 > end)
                         {
                             yield return $"      Feature: {GetFeatureIdName(featureId)} (0x{featureId:X2}) [truncated]";
@@ -761,6 +801,7 @@ public static class TdsTokenParser
                         fePos += 4;
                         string featureName = GetFeatureIdName(featureId);
                         yield return $"      Feature: {featureName} (0x{featureId:X2}) | DataLength: {dataLen}";
+                        if (dataLen > end - fePos) { yield return "  [truncated Login7 feature]"; yield break; }
                         fePos += (int)dataLen;
                     }
                 }
@@ -1190,14 +1231,7 @@ public static class TdsTokenParser
         int pos = offset;
         int end = offset + length;
 
-        // Skip ALL_HEADERS (same as SQL Batch — 4-byte TotalLength including itself)
-        if (end - pos >= 4)
-        {
-            uint totalHeaderLength = (uint)(buffer[pos] | (buffer[pos + 1] << 8)
-                | (buffer[pos + 2] << 16) | (buffer[pos + 3] << 24));
-            if (totalHeaderLength >= 4 && totalHeaderLength <= (uint)length)
-                pos += (int)totalHeaderLength;
-        }
+        pos = SkipHeaders(buffer, offset, length);
 
         // Parse RPCs in the batch
         int rpcIndex = 0;
@@ -1228,10 +1262,11 @@ public static class TdsTokenParser
 
             // ── Read ALL parameters ─────────────────────────────────────
             var allParams = new List<RpcParam>();
-            while (pos < end)
+            bool incomplete = false;
+            while (pos < end && buffer[pos] != 0xFF && buffer[pos] != 0xFE)
             {
                 var p = TryReadRpcParam(buffer, ref pos, end);
-                if (p is null) break;
+                if (p is null) { incomplete = true; break; }
                 allParams.Add(p);
             }
 
@@ -1274,8 +1309,12 @@ public static class TdsTokenParser
             }
 
             rpcIndex++;
-            // Cannot reliably find next RPC boundary once params are exhausted, so stop
-            break;
+            if (incomplete)
+            {
+                yield return $"  [unsupported or truncated RPC parameter near +0x{pos-offset:X}]";
+                yield break;
+            }
+            if (pos < end && buffer[pos++] == 0xFE) yield return "  RPC NOEXEC";
         }
 
         if (rpcIndex == 0)
@@ -1315,535 +1354,27 @@ public static class TdsTokenParser
     /// </summary>
     private static RpcParam? TryReadTypedValue(byte[] buffer, ref int pos, int end, string name, bool isOutput, bool isDefault)
     {
-        // ── TYPE_INFO + value ───────────────────────────────────────
         if (pos >= end) return null;
-        byte typeId = buffer[pos]; pos++;
-
-        switch (typeId)
+        if (buffer[pos] == 0xF3)
         {
-            // ── INTNTYPE (0x26) ──
-            case 0x26:
-            {
-                if (pos >= end) return null;
-                byte maxLength = buffer[pos]; pos++;
-                string typeName = maxLength switch { 8 => "bigint", 4 => "int", 2 => "smallint", 1 => "tinyint", _ => $"int({maxLength})" };
-                if (pos >= end) return null;
-                byte actualLen = buffer[pos]; pos++;
-                if (actualLen == 0)
-                    return new RpcParam(name, typeName, "NULL", null, null, isOutput, isDefault);
-                if (pos + actualLen > end) return null;
-                string display; int? intVal = null;
-                if (actualLen == 8)
-                {
-                    long v = BitConverter.ToInt64(buffer, pos);
-                    display = v.ToString(); intVal = (int)v;
-                }
-                else if (actualLen == 4)
-                {
-                    int v = BitConverter.ToInt32(buffer, pos);
-                    display = v.ToString(); intVal = v;
-                }
-                else if (actualLen == 2)
-                {
-                    short v = BitConverter.ToInt16(buffer, pos);
-                    display = v.ToString(); intVal = v;
-                }
-                else { display = buffer[pos].ToString(); intVal = buffer[pos]; }
-                pos += actualLen;
-                return new RpcParam(name, typeName, display, null, intVal, isOutput, isDefault);
-            }
-
-            // ── BITNTYPE (0x68) ──
-            case 0x68:
-            {
-                if (pos >= end) return null;
-                pos++; // maxLen
-                if (pos >= end) return null;
-                byte actualLen = buffer[pos]; pos++;
-                if (actualLen == 0) return new RpcParam(name, "bit", "NULL", null, null, isOutput, isDefault);
-                if (pos + actualLen > end) return null;
-                string display = buffer[pos] == 0 ? "0" : "1";
-                pos += actualLen;
-                return new RpcParam(name, "bit", display, null, null, isOutput, isDefault);
-            }
-
-            // ── FLTNTYPE (0x6D) ──
-            case 0x6D:
-            {
-                if (pos >= end) return null;
-                byte maxLen = buffer[pos]; pos++;
-                string typeName = maxLen == 4 ? "real" : "float";
-                if (pos >= end) return null;
-                byte actualLen = buffer[pos]; pos++;
-                if (actualLen == 0) return new RpcParam(name, typeName, "NULL", null, null, isOutput, isDefault);
-                if (pos + actualLen > end) return null;
-                string display = actualLen == 4
-                    ? BitConverter.ToSingle(buffer, pos).ToString("G")
-                    : BitConverter.ToDouble(buffer, pos).ToString("G");
-                pos += actualLen;
-                return new RpcParam(name, typeName, display, null, null, isOutput, isDefault);
-            }
-
-            // ── MONEYNTYPE (0x6E) ──
-            case 0x6E:
-            {
-                if (pos >= end) return null;
-                byte maxLen = buffer[pos]; pos++;
-                string typeName = maxLen == 4 ? "smallmoney" : "money";
-                if (pos >= end) return null;
-                byte actualLen = buffer[pos]; pos++;
-                if (actualLen == 0) return new RpcParam(name, typeName, "NULL", null, null, isOutput, isDefault);
-                if (pos + actualLen > end) return null;
-                pos += actualLen;
-                return new RpcParam(name, typeName, $"({actualLen} bytes)", null, null, isOutput, isDefault);
-            }
-
-            // ── DATETIMNTYPE (0x6F) ──
-            case 0x6F:
-            {
-                if (pos >= end) return null;
-                byte maxLen = buffer[pos]; pos++;
-                string typeName = maxLen == 4 ? "smalldatetime" : "datetime";
-                if (pos >= end) return null;
-                byte actualLen = buffer[pos]; pos++;
-                if (actualLen == 0) return new RpcParam(name, typeName, "NULL", null, null, isOutput, isDefault);
-                if (pos + actualLen > end) return null;
-                pos += actualLen;
-                return new RpcParam(name, typeName, $"({actualLen} bytes)", null, null, isOutput, isDefault);
-            }
-
-            // ── GUIDTYPE (0x24) ──
-            case 0x24:
-            {
-                if (pos >= end) return null;
-                pos++; // maxLen (always 16)
-                if (pos >= end) return null;
-                byte actualLen = buffer[pos]; pos++;
-                if (actualLen == 0) return new RpcParam(name, "uniqueidentifier", "NULL", null, null, isOutput, isDefault);
-                if (pos + actualLen > end) return null;
-                string display = actualLen == 16
-                    ? new Guid(buffer.AsSpan(pos, 16)).ToString()
-                    : FormatHex(buffer, pos, actualLen, 32);
-                pos += actualLen;
-                return new RpcParam(name, "uniqueidentifier", display, null, null, isOutput, isDefault);
-            }
-
-            // ── DECIMALNTYPE (0x6A) / NUMERICNTYPE (0x6C) ──
-            case 0x6A: case 0x6C:
-            {
-                if (pos + 3 > end) return null;
-                byte maxLen = buffer[pos]; pos++;
-                byte precision = buffer[pos]; pos++;
-                byte scale = buffer[pos]; pos++;
-                string typeName = typeId == 0x6A ? $"decimal({precision},{scale})" : $"numeric({precision},{scale})";
-                if (pos >= end) return null;
-                byte actualLen = buffer[pos]; pos++;
-                if (actualLen == 0) return new RpcParam(name, typeName, "NULL", null, null, isOutput, isDefault);
-                if (pos + actualLen > end) return null;
-                string display = DecodeDecimal(buffer, pos, actualLen, scale);
-                pos += actualLen;
-                return new RpcParam(name, typeName, display, null, null, isOutput, isDefault);
-            }
-
-            // ── NVARCHARTYPE (0xE7) ──
-            case 0xE7:
-            {
-                var (typeName, strVal) = ReadNVarCharFull(buffer, ref pos, end);
-                if (typeName is null) return null;
-                string display = strVal is null ? "NULL" : $"'{Truncate(strVal, 200)}'";
-                return new RpcParam(name, typeName, display, strVal, null, isOutput, isDefault);
-            }
-
-            // ── BIGVARCHARTYPE (0xA7) ──
-            case 0xA7:
-            {
-                if (pos + 7 > end) return null;
-                ushort maxLen = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
-                pos += 2 + 5; // maxLen + collation
-                string typeName = maxLen == 0xFFFF ? "varchar(max)" : $"varchar({maxLen})";
-                var (strVal, byteCount) = ReadVarCharValue(buffer, ref pos, end, maxLen);
-                string display = strVal is null ? "NULL" : $"'{Truncate(strVal, 200)}'";
-                return new RpcParam(name, typeName, display, strVal, null, isOutput, isDefault);
-            }
-
-            // ── BIGVARBINARYTYPE (0xA5) / BIGBINARYTYPE (0xAD) ──
-            // TYPE_INFO: 2-byte maxLen, no collation. Value: 2-byte length (0xFFFF = NULL), or PLP for varbinary(max).
-            case 0xA5: case 0xAD:
-            {
-                if (pos + 2 > end) return null;
-                ushort maxLen = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
-                pos += 2;
-                string typeName = typeId == 0xAD ? $"binary({maxLen})"
-                    : maxLen == 0xFFFF ? "varbinary(max)" : $"varbinary({maxLen})";
-                var (bytes, byteCount) = ReadVarBinaryValue(buffer, ref pos, end, maxLen);
-                string display = bytes is null
-                    ? "NULL"
-                    : $"{FormatHex(bytes, 0, bytes.Length, 64)} ({bytes.Length} bytes)";
-                return new RpcParam(name, typeName, display, null, null, isOutput, isDefault);
-            }
-
-            // ── XMLTYPE (0xF1) ──
-            case 0xF1:
-            {
-                if (pos >= end) return null;
-                byte hasSchema = buffer[pos]; pos++;
-                if (hasSchema != 0)
-                {
-                    if (!SkipBVarChar(buffer, ref pos, end)) return null;
-                    if (!SkipBVarChar(buffer, ref pos, end)) return null;
-                    if (!SkipUShortVarChar(buffer, ref pos, end)) return null;
-                }
-                var (strVal, _) = ReadPlpAsString(buffer, ref pos, end);
-                string display = strVal is null ? "NULL" : $"'{Truncate(strVal, 200)}'";
-                return new RpcParam(name, "xml", display, strVal, null, isOutput, isDefault);
-            }
-
-            // ── Fixed-length types ──────────────────────────────────
-            case 0x30: // TINYINT
-            {
-                if (pos + 1 > end) return null;
-                string display = buffer[pos].ToString();
-                pos += 1;
-                return new RpcParam(name, "tinyint", display, null, buffer[pos - 1], isOutput, isDefault);
-            }
-            case 0x32: // BIT
-            {
-                if (pos + 1 > end) return null;
-                string display = buffer[pos] == 0 ? "0" : "1";
-                pos += 1;
-                return new RpcParam(name, "bit", display, null, null, isOutput, isDefault);
-            }
-            case 0x34: // SMALLINT
-            {
-                if (pos + 2 > end) return null;
-                short v = BitConverter.ToInt16(buffer, pos);
-                pos += 2;
-                return new RpcParam(name, "smallint", v.ToString(), null, v, isOutput, isDefault);
-            }
-            case 0x38: // INT
-            {
-                if (pos + 4 > end) return null;
-                int v = BitConverter.ToInt32(buffer, pos);
-                pos += 4;
-                return new RpcParam(name, "int", v.ToString(), null, v, isOutput, isDefault);
-            }
-            case 0x3B: // REAL (FLT4)
-            {
-                if (pos + 4 > end) return null;
-                float v = BitConverter.ToSingle(buffer, pos);
-                pos += 4;
-                return new RpcParam(name, "real", v.ToString("G"), null, null, isOutput, isDefault);
-            }
-            case 0x3C: // SMALLMONEY
-            {
-                if (pos + 4 > end) return null;
-                pos += 4;
-                return new RpcParam(name, "smallmoney", "(4 bytes)", null, null, isOutput, isDefault);
-            }
-            case 0x3D: // DATETIME
-            {
-                if (pos + 8 > end) return null;
-                pos += 8;
-                return new RpcParam(name, "datetime", "(8 bytes)", null, null, isOutput, isDefault);
-            }
-            case 0x3E: // FLOAT (FLT8)
-            {
-                if (pos + 8 > end) return null;
-                double v = BitConverter.ToDouble(buffer, pos);
-                pos += 8;
-                return new RpcParam(name, "float", v.ToString("G"), null, null, isOutput, isDefault);
-            }
-            case 0x7A: // MONEY
-            {
-                if (pos + 8 > end) return null;
-                pos += 8;
-                return new RpcParam(name, "money", "(8 bytes)", null, null, isOutput, isDefault);
-            }
-            case 0x7F: // BIGINT
-            {
-                if (pos + 8 > end) return null;
-                long v = BitConverter.ToInt64(buffer, pos);
-                pos += 8;
-                return new RpcParam(name, "bigint", v.ToString(), null, null, isOutput, isDefault);
-            }
-
-            // ── DATE (0x28) ──
-            case 0x28:
-            {
-                if (pos >= end) return null;
-                byte actualLen = buffer[pos]; pos++;
-                if (actualLen == 0) return new RpcParam(name, "date", "NULL", null, null, isOutput, isDefault);
-                if (pos + actualLen > end) return null;
-                pos += actualLen;
-                return new RpcParam(name, "date", $"({actualLen} bytes)", null, null, isOutput, isDefault);
-            }
-            // ── TIME (0x29), DATETIME2 (0x2A), DATETIMEOFFSET (0x2B) ──
-            case 0x29: case 0x2A: case 0x2B:
-            {
-                if (pos >= end) return null;
-                byte scale = buffer[pos]; pos++;
-                string typeName = typeId switch { 0x29 => $"time({scale})", 0x2A => $"datetime2({scale})", _ => $"datetimeoffset({scale})" };
-                if (pos >= end) return null;
-                byte actualLen = buffer[pos]; pos++;
-                if (actualLen == 0) return new RpcParam(name, typeName, "NULL", null, null, isOutput, isDefault);
-                if (pos + actualLen > end) return null;
-                pos += actualLen;
-                return new RpcParam(name, typeName, $"({actualLen} bytes)", null, null, isOutput, isDefault);
-            }
-
-            // ── NCHARTYPE (0xEF) — fixed-width Unicode ──
-            case 0xEF:
-            {
-                var (typeName, strVal) = ReadNVarCharFull(buffer, ref pos, end);
-                if (typeName is null) return null;
-                typeName = typeName.Replace("nvarchar", "nchar");
-                string display = strVal is null ? "NULL" : $"'{Truncate(strVal, 200)}'";
-                return new RpcParam(name, typeName, display, strVal, null, isOutput, isDefault);
-            }
-
-            // ── BIGCHARTYPE (0xAF) — fixed-width ANSI; TYPE_INFO: 2-byte maxLen + 5-byte collation ──
-            case 0xAF:
-            {
-                if (pos + 7 > end) return null;
-                ushort maxLen = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
-                pos += 2 + 5; // maxLen + collation
-                string typeName = $"char({maxLen})";
-                var (strVal, _) = ReadVarCharValue(buffer, ref pos, end, maxLen);
-                string display = strVal is null ? "NULL" : $"'{Truncate(strVal, 200)}'";
-                return new RpcParam(name, typeName, display, strVal, null, isOutput, isDefault);
-            }
-
-            // ── VECTORTYPE (0xF5) — SQL Server vector type ──
-            // TYPE_INFO: 2-byte maxLen (bytes: 8 + dimensions × elementSize, NOT dimensions) + 1 byte element type
-            // Value: 2-byte actualLen + data
-            // Vector header (8 bytes): magic(0xA9) + version(0x01) + dimensions(2 LE) + elementType(1) + reserved(3)
-            // Followed by dimensions × elementSize raw bytes
-            case 0xF5:
-            {
-                if (pos + 3 > end) return null;
-                ushort maxLen = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
-                pos += 2;
-                byte vectorElementType = buffer[pos]; pos++;
-                // Value: 2-byte actual length + data
-                if (pos + 2 > end) return null;
-                ushort actualLen = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
-                pos += 2;
-                string declaredType = TdsColumnParser.FormatVectorType(maxLen, vectorElementType);
-                if (actualLen == 0xFFFF)
-                    return new RpcParam(name, declaredType, "NULL", null, null, isOutput, isDefault);
-                if (pos + actualLen > end) return null;
-                string display;
-                string typeName = declaredType;
-                if (actualLen >= 8 && buffer[pos] == 0xA9) // validate magic number
-                {
-                    ushort dimensions = (ushort)(buffer[pos + 2] | (buffer[pos + 3] << 8));
-                    typeName = buffer[pos + 4] == 0x01 ? $"vector({dimensions}, float16)" : $"vector({dimensions})";
-                    display = TdsColumnParser.DecodeVectorValue(buffer, pos, actualLen);
-                }
-                else
-                {
-                    display = FormatHex(buffer, pos, actualLen, 64);
-                }
-                pos += actualLen;
-                return new RpcParam(name, typeName, display, null, null, isOutput, isDefault);
-            }
-
-            // ── IMAGE (0x22) / TEXT (0x23) / NTEXT (0x63) — legacy LOB types ──
-            case 0x22: case 0x23: case 0x63:
-            {
-                // These have complex TEXT_PTR structures; skip as opaque
-                return null;
-            }
-
-            // ── JSONTYPE (0xF4) — JSON PLP type (UTF-8) ──
-            // TYPE_INFO: just the type byte (no additional metadata)
-            // Value: PLP encoding (8-byte total length + 4-byte chunks + zero terminator)
-            case 0xF4:
-            {
-                // No additional TYPE_INFO bytes for JSON
-                // Read PLP value
-                if (pos + 8 > end) return null;
-                ulong plpLen = BitConverter.ToUInt64(buffer, pos);
-                pos += 8;
-                if (plpLen == 0xFFFFFFFFFFFFFFFF)
-                    return new RpcParam(name, "json", "NULL", null, null, isOutput, isDefault);
-                var plpData = new List<byte>();
-                while (pos + 4 <= end)
-                {
-                    uint chunkLen = BitConverter.ToUInt32(buffer, pos);
-                    pos += 4;
-                    if (chunkLen == 0) break;
-                    if (pos + (int)chunkLen > end) return null;
-                    for (int c = 0; c < (int)chunkLen; c++)
-                        plpData.Add(buffer[pos + c]);
-                    pos += (int)chunkLen;
-                }
-                string jsonStr = System.Text.Encoding.UTF8.GetString(plpData.ToArray());
-                string display = jsonStr.Length > 200 ? $"'{jsonStr[..200]}...'" : $"'{jsonStr}'";
-                return new RpcParam(name, "json", display, jsonStr, null, isOutput, isDefault);
-            }
-
-            default:
-                return null;
+            var reader = new MetadataReader(buffer, pos + 1, end);
+            var (type, rows) = reader.Table();
+            pos = reader.Position;
+            return new RpcParam(name, $"TVP {type}", $"{rows} row(s)", null, null, isOutput, isDefault);
         }
-    }
 
-    // ── RPC value-reading helpers ────────────────────────────────────
+        // RPC and RETURNVALUE have no column name after TYPE_INFO. Classic LOBs
+        // have a different wire layout in RPCs. Stop before assuming a row layout.
+        if (buffer[pos] is 0x22 or 0x23 or 0x63 ||
+            !TdsColumnParser.TryTypeInfo(buffer, ref pos, end, out var info)) return null;
 
-    /// <summary>Reads NVARCHAR type info + value, returns (typeName, stringValue).</summary>
-    private static (string? TypeName, string? StringValue) ReadNVarCharFull(byte[] buffer, ref int pos, int end)
-    {
-        if (pos + 7 > end) return (null, null);
-        ushort maxLen = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
-        pos += 2;
-        pos += 5; // collation
-        string typeName = maxLen == 0xFFFF ? "nvarchar(max)" : $"nvarchar({maxLen / 2})";
-
-        if (maxLen == 0xFFFF)
-        {
-            // PLP format
-            if (pos + 8 > end) return (typeName, null);
-            ulong totalLen = BitConverter.ToUInt64(buffer, pos);
-            pos += 8;
-            if (totalLen == 0xFFFFFFFFFFFFFFFE) return (typeName, null); // NULL sentinel
-            if (totalLen == 0) return (typeName, ""); // empty
-
-            var sb = new StringBuilder();
-            while (pos + 4 <= end)
-            {
-                uint chunkLen = (uint)(buffer[pos] | (buffer[pos + 1] << 8)
-                    | (buffer[pos + 2] << 16) | (buffer[pos + 3] << 24));
-                pos += 4;
-                if (chunkLen == 0) break;
-                if (pos + (int)chunkLen > end) break;
-                sb.Append(Encoding.Unicode.GetString(buffer, pos, (int)chunkLen));
-                pos += (int)chunkLen;
-            }
-            return (typeName, sb.ToString());
-        }
-        else
-        {
-            if (pos + 2 > end) return (typeName, null);
-            ushort actualLen = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
-            pos += 2;
-            if (actualLen == 0xFFFF) return (typeName, null); // NULL
-            if (pos + actualLen > end) return (typeName, null);
-            string result = Encoding.Unicode.GetString(buffer, pos, actualLen);
-            pos += actualLen;
-            return (typeName, result);
-        }
-    }
-
-    /// <summary>Reads VARCHAR value (ANSI), returns (string, byteCount).</summary>
-    private static (string? Value, int ByteCount) ReadVarCharValue(byte[] buffer, ref int pos, int end, ushort maxLen)
-    {
-        if (maxLen == 0xFFFF)
-        {
-            var (str, _) = ReadPlpAsString(buffer, ref pos, end);
-            return (str, 0);
-        }
-        if (pos + 2 > end) return (null, 0);
-        ushort actualLen = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
-        pos += 2;
-        if (actualLen == 0xFFFF) return (null, 0); // NULL
-        if (pos + actualLen > end) return (null, 0);
-        string result = Encoding.ASCII.GetString(buffer, pos, actualLen);
-        pos += actualLen;
-        return (result, actualLen);
-    }
-
-    /// <summary>Reads VARBINARY value, returns (byte[], byteCount).</summary>
-    private static (byte[]? Value, int ByteCount) ReadVarBinaryValue(byte[] buffer, ref int pos, int end, ushort maxLen)
-    {
-        if (maxLen == 0xFFFF)
-        {
-            return ReadPlpAsBytes(buffer, ref pos, end);
-        }
-        if (pos + 2 > end) return (null, 0);
-        ushort actualLen = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
-        pos += 2;
-        if (actualLen == 0xFFFF) return (null, 0); // NULL
-        if (pos + actualLen > end) return (null, 0);
-        byte[] result = new byte[actualLen];
-        Buffer.BlockCopy(buffer, pos, result, 0, actualLen);
-        pos += actualLen;
-        return (result, actualLen);
-    }
-
-    /// <summary>Reads a PLP stream and returns its contents as a UTF-16LE string.</summary>
-    private static (string? Value, int ByteCount) ReadPlpAsString(byte[] buffer, ref int pos, int end)
-    {
-        if (pos + 8 > end) return (null, 0);
-        ulong totalLen = BitConverter.ToUInt64(buffer, pos);
-        pos += 8;
-        if (totalLen == 0xFFFFFFFFFFFFFFFE) return (null, 0);
-        if (totalLen == 0) return ("", 0);
-
-        var sb = new StringBuilder();
-        int byteCount = 0;
-        while (pos + 4 <= end)
-        {
-            uint chunkLen = (uint)(buffer[pos] | (buffer[pos + 1] << 8)
-                | (buffer[pos + 2] << 16) | (buffer[pos + 3] << 24));
-            pos += 4;
-            if (chunkLen == 0) break;
-            if (pos + (int)chunkLen > end) break;
-            sb.Append(Encoding.Unicode.GetString(buffer, pos, (int)chunkLen));
-            byteCount += (int)chunkLen;
-            pos += (int)chunkLen;
-        }
-        return (sb.ToString(), byteCount);
-    }
-
-    /// <summary>Reads a PLP stream and returns its contents as a byte array.</summary>
-    private static (byte[]? Value, int ByteCount) ReadPlpAsBytes(byte[] buffer, ref int pos, int end)
-    {
-        if (pos + 8 > end) return (null, 0);
-        ulong totalLen = BitConverter.ToUInt64(buffer, pos);
-        pos += 8;
-        if (totalLen == 0xFFFFFFFFFFFFFFFE) return (null, 0);
-        if (totalLen == 0) return (Array.Empty<byte>(), 0);
-
-        using var ms = new MemoryStream();
-        while (pos + 4 <= end)
-        {
-            uint chunkLen = (uint)(buffer[pos] | (buffer[pos + 1] << 8)
-                | (buffer[pos + 2] << 16) | (buffer[pos + 3] << 24));
-            pos += 4;
-            if (chunkLen == 0) break;
-            if (pos + (int)chunkLen > end) break;
-            ms.Write(buffer, pos, (int)chunkLen);
-            pos += (int)chunkLen;
-        }
-        byte[] result = ms.ToArray();
-        return (result, result.Length);
-    }
-
-    /// <summary>Decodes a SQL DECIMAL/NUMERIC value from its binary TDS representation.</summary>
-    private static string DecodeDecimal(byte[] buffer, int pos, int actualLen, byte scale)
-    {
-        if (actualLen < 1) return "(0 bytes)";
-        byte sign = buffer[pos]; // 0 = negative, 1 = positive
-        int dataLen = actualLen - 1;
-        if (dataLen <= 0) return "0";
-
-        // Read the integer value (little-endian, up to 16 bytes = 128 bits)
-        // Use decimal for up to 12 bytes, fall back to string for larger
-        if (dataLen <= 12)
-        {
-            decimal intPart = 0;
-            decimal multiplier = 1;
-            for (int i = 0; i < dataLen; i++)
-            {
-                intPart += buffer[pos + 1 + i] * multiplier;
-                multiplier *= 256;
-            }
-            for (int i = 0; i < scale; i++)
-                intPart /= 10;
-            if (sign == 0) intPart = -intPart;
-            return intPart.ToString();
-        }
-        return FormatHex(buffer, pos, actualLen, 32);
+        var (values, length) = TdsColumnParser.ReadRow(buffer, pos, end, [info]);
+        pos += length;
+        string? value = values[0];
+        bool text = info.TypeByte is 0xA7 or 0xAF or 0xE7 or 0xEF or 0xF1 or 0xF4;
+        int? handle = info.TypeByte is 0x26 or 0x38 && int.TryParse(value, out int parsed) ? parsed : null;
+        string display = value == null ? "NULL" : text ? $"'{Truncate(value, 200).Replace("'", "''")}'" : value;
+        return new RpcParam(name, info.SqlType, display, text ? value : null, handle, isOutput, isDefault);
     }
 
     private static string FormatHex(byte[] buffer, int offset, int length, int maxHexChars)
@@ -1859,44 +1390,6 @@ public static class TdsTokenParser
 
     private static string Truncate(string s, int maxLen)
         => s.Length <= maxLen ? s : s[..maxLen] + "...";
-
-    private static void SkipPlpValue(byte[] buffer, ref int pos, int end)
-    {
-        if (pos + 8 > end) return;
-        ulong totalLen = BitConverter.ToUInt64(buffer, pos);
-        pos += 8;
-        if (totalLen == 0xFFFFFFFFFFFFFFFE || totalLen == 0) return;
-        while (pos + 4 <= end)
-        {
-            uint chunkLen = (uint)(buffer[pos] | (buffer[pos + 1] << 8)
-                | (buffer[pos + 2] << 16) | (buffer[pos + 3] << 24));
-            pos += 4;
-            if (chunkLen == 0) break;
-            if (pos + (int)chunkLen > end) break;
-            pos += (int)chunkLen;
-        }
-    }
-
-    private static bool SkipBVarChar(byte[] buffer, ref int pos, int end)
-    {
-        if (pos >= end) return false;
-        byte len = buffer[pos]; pos++;
-        int byteLen = len * 2;
-        if (pos + byteLen > end) return false;
-        pos += byteLen;
-        return true;
-    }
-
-    private static bool SkipUShortVarChar(byte[] buffer, ref int pos, int end)
-    {
-        if (pos + 2 > end) return false;
-        ushort len = (ushort)(buffer[pos] | (buffer[pos + 1] << 8));
-        pos += 2;
-        int byteLen = len * 2;
-        if (pos + byteLen > end) return false;
-        pos += byteLen;
-        return true;
-    }
 
     private static ushort ReadUInt16(byte[] buffer, ref int pos, int end)
     {

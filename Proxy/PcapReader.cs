@@ -683,49 +683,15 @@ internal sealed class TdsFlowProcessor : IDisposable
                                 long tsMillis, int packetNumber)
     {
         var half = clientToServer ? flow.C2S : flow.S2C;
-        var assembler = clientToServer ? flow.C2SAssembler : flow.S2CAssembler;
         string direction = clientToServer ? "CLIENT --> SERVER" : "SERVER --> CLIENT";
         var dt = tsMillis > 0
             ? DateTimeOffset.FromUnixTimeMilliseconds(tsMillis).LocalDateTime
             : DateTime.MinValue;
         string tsPrefix = tsMillis > 0 ? $"[{dt:HH:mm:ss.fff}] " : "";
 
-        // Append to TDS byte buffer
-        half.TdsBuffer.Write(data, offset, length);
-        byte[] buf = half.TdsBuffer.GetBuffer();
-        int bufLen = (int)half.TdsBuffer.Length;
-        int pos = 0;
-
-        while (pos + TdsPacketHeader.HeaderSize <= bufLen)
+        foreach (var packet in half.Decoder.Feed(data, offset, length))
         {
-            var header = TdsPacketHeader.TryParse(buf.AsSpan(pos, TdsPacketHeader.HeaderSize));
-            if (header is null) break;
-            byte typeByte = buf[pos];
-            if (typeByte < 0x01 || typeByte > 0x12 || header.Length < TdsPacketHeader.HeaderSize || header.Length > 65535)
-            {
-                // Likely TLS-wrapped traffic or out-of-sync. Skip remaining buffered bytes.
-                // Only surface this if the flow has already been announced — otherwise
-                // it's noise from a flow that never carried a valid TDS packet (e.g.
-                // a SqlClient parallel-IP race loser with stray bytes, or a mid-stream
-                // capture starting partway through TLS).
-                if (flow.Announced)
-                {
-                    if (typeByte == 0x14 || typeByte == 0x15 || typeByte == 0x16 || typeByte == 0x17)
-                    {
-                        WriteFlowLine(flow, $"{tsPrefix}[Conn#{flow.Id:D3}] {direction} | TLS record (type 0x{typeByte:X2}, {bufLen - pos} bytes buffered) — encrypted, cannot decode");
-                    }
-                    else
-                    {
-                        WriteFlowLine(flow, $"{tsPrefix}[Conn#{flow.Id:D3}] {direction} | Non-TDS payload (first byte 0x{typeByte:X2}, {bufLen - pos} bytes) — discarding");
-                    }
-                }
-                pos = bufLen;
-                break;
-            }
-
-            if (pos + header.Length > bufLen)
-                break; // wait for more bytes
-
+            if (!flow.Announced && packet.Header == null && packet.Diagnostic?.StartsWith("TLS") != true) continue;
             // First valid TDS packet for this flow: assign Conn# and announce.
             if (!flow.Announced)
             {
@@ -739,49 +705,16 @@ internal sealed class TdsFlowProcessor : IDisposable
                 WriteFlowLine(flow, $"{tsPrefix}[INFO] New connection #{flow.Id:D3}: {flow.ClientEndpoint} ⇄ {flow.ServerEndpoint}");
             }
 
-            WriteFlowLine(flow, $"{tsPrefix}[Conn#{flow.Id:D3}] {direction} | {header}");
-
-            int payloadLen = header.Length - TdsPacketHeader.HeaderSize;
-            if (payloadLen > 0)
-            {
-                foreach (string line in assembler.ProcessPacket(header, buf, pos + TdsPacketHeader.HeaderSize, payloadLen))
-                    WriteFlowLine(flow, line);
-
-                if (_hexDump)
-                {
-                    WriteFlowLine(flow, "  Hex dump:");
-                    WriteHexDump(buf, pos + TdsPacketHeader.HeaderSize, payloadLen, line => WriteFlowLine(flow, line));
-                }
-            }
-
-            pos += header.Length;
+            foreach (var line in TraceRenderer.Render(packet, $"{tsPrefix}[Conn#{flow.Id:D3}] {direction}", _hexDump, flow.Exchanges))
+                WriteFlowLine(flow, line);
         }
-
-        // Compact buffer: keep only unread tail
-        if (pos > 0)
-        {
-            int remaining = bufLen - pos;
-            if (remaining > 0)
-            {
-                var tail = new byte[remaining];
-                Buffer.BlockCopy(buf, pos, tail, 0, remaining);
-                half.TdsBuffer.SetLength(0);
-                half.TdsBuffer.Write(tail, 0, remaining);
-            }
-            else
-            {
-                half.TdsBuffer.SetLength(0);
-            }
-        }
-
-        // Suppress unused warnings
-        _ = packetNumber;
-        _ = _verbose;
     }
 
     public void Flush()
     {
-        // Nothing to do — incomplete TDS messages are simply not emitted.
+        foreach (var flow in _flows.Values.Where(f => f.Announced))
+            foreach (var item in flow.C2S.Decoder.Finish().Concat(flow.S2C.Decoder.Finish()))
+                WriteFlowLine(flow, $"[Conn#{flow.Id:D3}] {item.Diagnostic}");
     }
 
     public void PrintSummary()
@@ -833,18 +766,6 @@ internal sealed class TdsFlowProcessor : IDisposable
         return Path.Combine(dir, $"{name}_{connId:D3}{ext}");
     }
 
-    private static void WriteHexDump(byte[] data, int offset, int length, Action<string> write)
-    {
-        const int bytesPerLine = 16;
-        for (int i = 0; i < length; i += bytesPerLine)
-        {
-            int lineLen = Math.Min(bytesPerLine, length - i);
-            string hex = string.Join(" ", data.Skip(offset + i).Take(lineLen).Select(b => $"{b:X2}"));
-            string ascii = new string(data.Skip(offset + i).Take(lineLen).Select(b => b >= 32 && b < 127 ? (char)b : '.').ToArray());
-            write($"    {i:X4}  {hex,-47}  {ascii}");
-        }
-    }
-
     private sealed class FlowState
     {
         public int Id { get; set; }
@@ -852,10 +773,9 @@ internal sealed class TdsFlowProcessor : IDisposable
         public string ClientEndpoint { get; init; } = "";
         public string ServerEndpoint { get; init; } = "";
         public StreamWriter? PerConnWriter { get; set; }
+        public ExchangeTracker Exchanges { get; } = new();
         public HalfStream C2S { get; } = new();
         public HalfStream S2C { get; } = new();
-        public TdsMessageAssembler C2SAssembler { get; } = new();
-        public TdsMessageAssembler S2CAssembler { get; } = new();
     }
 
     private sealed class HalfStream
@@ -863,6 +783,6 @@ internal sealed class TdsFlowProcessor : IDisposable
         public uint NextSeq;
         public bool Initialised;
         public readonly SortedDictionary<uint, byte[]> Pending = new();
-        public readonly MemoryStream TdsBuffer = new();
+        public readonly TraceDecoder Decoder = new();
     }
 }

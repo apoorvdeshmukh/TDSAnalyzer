@@ -51,6 +51,10 @@ public sealed class TdsPacketHeader
         };
     }
 
+    [Flags]
+    public enum PacketStatus : byte { EOM = 1, IGNORE = 2, RESETCONNECTION = 8, RESETCONNECTIONSKIPTRAN = 16 }
+    public string StatusText => $"0x{Status:X2} ({(PacketStatus)(Status & 0x1B)})";
+
     public override string ToString() =>
-        $"Type: {TypeName} (0x{Type:X2}) | Status: {(IsEndOfMessage ? "EOM" : $"0x{Status:X2}")} | Length: {Length} | SPID: {Spid} | PacketID: {PacketId}";
+        $"Type: {TypeName} (0x{Type:X2}) | Status: {StatusText} | Length: {Length} | SPID: {Spid} | PacketID: {PacketId}";
 }

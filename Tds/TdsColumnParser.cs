@@ -66,12 +66,23 @@ public enum TdsDataType : byte
 /// </summary>
 public sealed class ColumnInfo
 {
-    public string Name { get; init; } = "";
+    public string Name { get; internal set; } = "";
     public byte TypeByte { get; init; }
     public string TypeName { get; init; } = "";
     public int MaxLength { get; init; }
     public byte Precision { get; init; }
+    public ushort Flags { get; internal set; }
+    public int CodePage { get; init; }
     public byte Scale { get; init; }
+    public string SqlType => TypeByte switch
+    {
+        0x29 or 0x2A or 0x2B => $"{TypeName}({Scale})",
+        0x6A or 0x6C => $"{TypeName}({Precision},{Scale})",
+        0xA5 or 0xA7 or 0xAD or 0xAF or 0xE7 or 0xEF when MaxLength == 65535 => $"{TypeName}(max)",
+        0xE7 or 0xEF => $"{TypeName}({MaxLength / 2})",
+        0xA5 or 0xA7 or 0xAD or 0xAF => $"{TypeName}({MaxLength})",
+        _ => TypeName
+    };
 }
 
 /// <summary>
@@ -104,7 +115,7 @@ public static class TdsColumnParser
     /// Parses COLMETADATA token body (after the 0x81 token byte).
     /// Returns the list of columns and the number of bytes consumed from <paramref name="payload"/> starting at <paramref name="offset"/>.
     /// </summary>
-    public static (List<ColumnInfo> Columns, int BytesConsumed) ParseColMetadata(byte[] payload, int offset, int end)
+    public static (List<ColumnInfo> Columns, int BytesConsumed) ParseColMetadata(byte[] payload, int offset, int end, bool? hasCek = null)
     {
         var columns = new List<ColumnInfo>();
         int pos = offset;
@@ -116,21 +127,17 @@ public static class TdsColumnParser
         if (colCount == 0xFFFF)
             return (columns, pos - offset);
 
-        // CekTable: present when Always Encrypted is negotiated.
-        // The CekTable appears as a USHORT entry count right after colCount.
-        // We detect it by attempting a "dry run" parse — if the first column parse
-        // fails with the current position, we try skipping a CekTable.
-        int savedPos = pos;
-        bool parsedOk = TryParseColumns(payload, ref pos, end, colCount, columns);
-        if (!parsedOk)
+        // Standalone captures can begin after negotiation. Retry only in that case.
+        int start = pos;
+        if (hasCek == true) pos = SkipCekTable(payload, pos, end);
+        if (!TryParseColumns(payload, ref pos, end, colCount, columns))
         {
-            // Parsing failed — try skipping a CekTable from the saved position
+            if (hasCek.HasValue) throw new InvalidDataException("Invalid column metadata");
             columns.Clear();
-            pos = savedPos;
-            pos = SkipCekTable(payload, pos, end);
-            TryParseColumns(payload, ref pos, end, colCount, columns);
+            pos = SkipCekTable(payload, start, end);
+            if (!TryParseColumns(payload, ref pos, end, colCount, columns))
+                throw new InvalidDataException("Incomplete column metadata");
         }
-
         return (columns, pos - offset);
     }
 
@@ -191,7 +198,7 @@ public static class TdsColumnParser
     /// Attempts to parse <paramref name="colCount"/> column definitions starting at <paramref name="pos"/>.
     /// Returns true if all columns were parsed successfully.
     /// </summary>
-    private static bool TryParseColumns(byte[] payload, ref int pos, int end, int colCount, List<ColumnInfo> columns)
+    internal static bool TryParseColumns(byte[] payload, ref int pos, int end, int colCount, List<ColumnInfo> columns)
     {
         for (int col = 0; col < colCount; col++)
         {
@@ -201,207 +208,207 @@ public static class TdsColumnParser
             ushort flags = (ushort)(payload[pos] | (payload[pos + 1] << 8));
             pos += 2; // Flags
 
+            if (!TryTypeInfo(payload, ref pos, end, out var info)) return false;
             if (pos >= end) return false;
-            byte typeByte = payload[pos++];
-            string typeName;
-            int maxLen = 0;
-            byte precision = 0, scale = 0;
+            int nameBytes = payload[pos++] * 2;
+            if (nameBytes > end - pos) return false;
+            info.Name = Encoding.Unicode.GetString(payload, pos, nameBytes);
+            info.Flags = flags;
+            pos += nameBytes;
+            columns.Add(info);
+        }
+        return true;
+    }
 
-            int fixedLen = GetFixedLength(typeByte);
-            if (fixedLen >= 0)
+    internal static bool TryTypeInfo(byte[] payload, ref int pos, int end, out ColumnInfo info)
+    {
+        info = null!;
+        if (pos >= end) return false;
+        byte typeByte = payload[pos++];
+        string typeName;
+        int maxLen = 0;
+        int codePage = 0;
+        byte precision = 0, scale = 0;
+
+        int fixedLen = GetFixedLength(typeByte);
+        if (fixedLen >= 0)
+        {
+            // Fixed-length type — no extra metadata bytes
+            typeName = GetTypeName(typeByte);
+            maxLen = fixedLen;
+        }
+        else
+        {
+            // Variable-length type — read metadata depending on type
+            switch (typeByte)
             {
-                // Fixed-length type — no extra metadata bytes
-                typeName = GetTypeName(typeByte);
-                maxLen = fixedLen;
-            }
-            else
-            {
-                // Variable-length type — read metadata depending on type
-                switch (typeByte)
-                {
-                    // 1-byte maxlen types
-                    case (byte)TdsDataType.IntN:
-                    case (byte)TdsDataType.BitN:
-                    case (byte)TdsDataType.FltN:
-                    case (byte)TdsDataType.MoneyN:
-                    case (byte)TdsDataType.DateTimeN:
-                    case (byte)TdsDataType.Guid:
-                        if (pos >= end) goto done;
-                        maxLen = payload[pos++];
-                        typeName = GetNullableTypeName(typeByte, maxLen);
-                        break;
+                // 1-byte maxlen types
+                case (byte)TdsDataType.IntN:
+                case (byte)TdsDataType.BitN:
+                case (byte)TdsDataType.FltN:
+                case (byte)TdsDataType.MoneyN:
+                case (byte)TdsDataType.DateTimeN:
+                case (byte)TdsDataType.Guid:
+                    if (pos >= end) return false;
+                    maxLen = payload[pos++];
+                    typeName = GetNullableTypeName(typeByte, maxLen);
+                    break;
 
-                    case (byte)TdsDataType.DateN:
-                        maxLen = 3;
-                        typeName = "date";
-                        break;
+                case (byte)TdsDataType.DateN:
+                    maxLen = 3;
+                    typeName = "date";
+                    break;
 
-                    case (byte)TdsDataType.TimeN:
-                    case (byte)TdsDataType.DateTime2N:
-                    case (byte)TdsDataType.DateTimeOffsetN:
-                        if (pos >= end) goto done;
-                        scale = payload[pos++];
-                        typeName = GetTypeName(typeByte);
-                        maxLen = typeByte switch
-                        {
-                            (byte)TdsDataType.TimeN => 3 + (scale > 2 ? 1 : 0) + (scale > 4 ? 1 : 0),
-                            (byte)TdsDataType.DateTime2N => 3 + 3 + (scale > 2 ? 1 : 0) + (scale > 4 ? 1 : 0),
-                            (byte)TdsDataType.DateTimeOffsetN => 3 + 3 + 2 + (scale > 2 ? 1 : 0) + (scale > 4 ? 1 : 0),
-                            _ => 0
-                        };
-                        break;
+                case (byte)TdsDataType.TimeN:
+                case (byte)TdsDataType.DateTime2N:
+                case (byte)TdsDataType.DateTimeOffsetN:
+                    if (pos >= end) return false;
+                    scale = payload[pos++];
+                    typeName = GetTypeName(typeByte);
+                    maxLen = typeByte switch
+                    {
+                        (byte)TdsDataType.TimeN => 3 + (scale > 2 ? 1 : 0) + (scale > 4 ? 1 : 0),
+                        (byte)TdsDataType.DateTime2N => 3 + 3 + (scale > 2 ? 1 : 0) + (scale > 4 ? 1 : 0),
+                        (byte)TdsDataType.DateTimeOffsetN => 3 + 3 + 2 + (scale > 2 ? 1 : 0) + (scale > 4 ? 1 : 0),
+                        _ => 0
+                    };
+                    break;
 
-                    case (byte)TdsDataType.DecimalN:
-                    case (byte)TdsDataType.NumericN:
-                        if (pos + 3 > end) goto done;
-                        maxLen = payload[pos++]; // max length
-                        precision = payload[pos++];
-                        scale = payload[pos++];
-                        typeName = typeByte == (byte)TdsDataType.DecimalN ? "decimal" : "numeric";
-                        break;
+                case (byte)TdsDataType.DecimalN:
+                case (byte)TdsDataType.NumericN:
+                    if (pos + 3 > end) return false;
+                    maxLen = payload[pos++]; // max length
+                    precision = payload[pos++];
+                    scale = payload[pos++];
+                    typeName = typeByte == (byte)TdsDataType.DecimalN ? "decimal" : "numeric";
+                    break;
 
-                    // 2-byte maxlen + collation types (char/varchar/nchar/nvarchar)
-                    case (byte)TdsDataType.BigChar:
-                    case (byte)TdsDataType.BigVarChar:
-                    case (byte)TdsDataType.NChar:
-                    case (byte)TdsDataType.NVarChar:
-                        if (pos + 2 > end) goto done;
-                        maxLen = (ushort)(payload[pos] | (payload[pos + 1] << 8));
-                        pos += 2;
-                        // Collation: 5 bytes
-                        if (pos + 5 > end) goto done;
+                // 2-byte maxlen + collation types (char/varchar/nchar/nvarchar)
+                case (byte)TdsDataType.BigChar:
+                case (byte)TdsDataType.BigVarChar:
+                case (byte)TdsDataType.NChar:
+                case (byte)TdsDataType.NVarChar:
+                    if (pos + 2 > end) return false;
+                    maxLen = (ushort)(payload[pos] | (payload[pos + 1] << 8));
+                    pos += 2;
+                    // Collation: 5 bytes
+                    if (pos + 5 > end) return false;
+                    codePage = WireValue.CodePage(payload, pos);
+                    pos += 5;
+                    typeName = GetTypeName(typeByte);
+                    // For PLP (MAX) types, maxLen == 0xFFFF
+                    break;
+
+                // 2-byte maxlen binary types
+                case (byte)TdsDataType.BigBinary:
+                case (byte)TdsDataType.BigVarBinary:
+                    if (pos + 2 > end) return false;
+                    maxLen = (ushort)(payload[pos] | (payload[pos + 1] << 8));
+                    pos += 2;
+                    typeName = GetTypeName(typeByte);
+                    break;
+
+                // Long types with textptr etc (TEXT, NTEXT, IMAGE)
+                case (byte)TdsDataType.Text:
+                case (byte)TdsDataType.NText:
+                case (byte)TdsDataType.Image:
+                    if (pos + 4 > end) return false;
+                    maxLen = (int)(payload[pos] | (payload[pos + 1] << 8) | (payload[pos + 2] << 16) | (payload[pos + 3] << 24));
+                    pos += 4;
+                    typeName = GetTypeName(typeByte);
+                    // Collation for TEXT/NTEXT
+                    if (typeByte != (byte)TdsDataType.Image)
+                    {
+                        if (pos + 5 > end) return false;
+                        codePage = WireValue.CodePage(payload, pos);
                         pos += 5;
-                        typeName = GetTypeName(typeByte);
-                        // For PLP (MAX) types, maxLen == 0xFFFF
-                        break;
+                    }
+                    // Table name (numparts + B_VARCHAR parts)
+                    if (pos >= end) return false;
+                    byte numParts = payload[pos++];
+                    for (int p = 0; p < numParts; p++)
+                    {
+                        if (pos + 2 > end) return false;
+                        ushort partLen = (ushort)(payload[pos] | (payload[pos + 1] << 8));
+                        pos += 2 + partLen * 2;
+                    }
+                    break;
 
-                    // 2-byte maxlen binary types
-                    case (byte)TdsDataType.BigBinary:
-                    case (byte)TdsDataType.BigVarBinary:
-                        if (pos + 2 > end) goto done;
-                        maxLen = (ushort)(payload[pos] | (payload[pos + 1] << 8));
-                        pos += 2;
-                        typeName = GetTypeName(typeByte);
-                        break;
-
-                    // Long types with textptr etc (TEXT, NTEXT, IMAGE)
-                    case (byte)TdsDataType.Text:
-                    case (byte)TdsDataType.NText:
-                    case (byte)TdsDataType.Image:
-                        if (pos + 4 > end) goto done;
-                        maxLen = (int)(payload[pos] | (payload[pos + 1] << 8) | (payload[pos + 2] << 16) | (payload[pos + 3] << 24));
-                        pos += 4;
-                        typeName = GetTypeName(typeByte);
-                        // Collation for TEXT/NTEXT
-                        if (typeByte != (byte)TdsDataType.Image)
+                // XML (PLP)
+                case (byte)TdsDataType.Xml:
+                    if (pos >= end) return false;
+                    byte xmlSchema = payload[pos++];
+                    if (xmlSchema != 0)
+                    {
+                        // DB and owner are B_VARCHAR, collection is US_VARCHAR.
+                        for (int i = 0; i < 2; i++)
                         {
-                            if (pos + 5 > end) goto done;
-                            pos += 5;
+                            if (pos >= end) return false;
+                            int chars = payload[pos++];
+                            pos += chars * 2;
                         }
-                        // Table name (numparts + B_VARCHAR parts)
-                        if (pos >= end) goto done;
-                        byte numParts = payload[pos++];
-                        for (int p = 0; p < numParts; p++)
-                        {
-                            if (pos + 2 > end) goto done;
-                            ushort partLen = (ushort)(payload[pos] | (payload[pos + 1] << 8));
-                            pos += 2 + partLen * 2;
-                        }
-                        break;
+                        if (pos + 2 > end) return false;
+                        pos += 2 + 2 * BitConverter.ToUInt16(payload, pos);
+                    }
+                    typeName = "xml";
+                    maxLen = -1; // PLP
+                    break;
 
-                    // XML (PLP)
-                    case (byte)TdsDataType.Xml:
-                        if (pos >= end) goto done;
-                        byte xmlSchema = payload[pos++];
-                        if (xmlSchema != 0)
-                        {
-                            // Skip schema info: dbname, owning schema, xml schema collection
-                            for (int s = 0; s < 3; s++)
-                            {
-                                if (pos + 2 > end) goto done;
-                                ushort sLen = (ushort)(payload[pos] | (payload[pos + 1] << 8));
-                                pos += 2 + sLen * 2;
-                            }
-                        }
-                        typeName = "xml";
-                        maxLen = -1; // PLP
-                        break;
+                // JSON (PLP, UTF-8) — TYPE_INFO is just the type byte, no additional metadata
+                case (byte)TdsDataType.Json:
+                    typeName = "json";
+                    maxLen = -1; // PLP
+                    break;
 
-                    // JSON (PLP, UTF-8) — TYPE_INFO is just the type byte, no additional metadata
-                    case (byte)TdsDataType.Json:
-                        typeName = "json";
-                        maxLen = -1; // PLP
-                        break;
+                // SQL_VARIANT
+                case (byte)TdsDataType.Variant:
+                    if (pos + 4 > end) return false;
+                    maxLen = (int)(payload[pos] | (payload[pos + 1] << 8) | (payload[pos + 2] << 16) | (payload[pos + 3] << 24));
+                    pos += 4;
+                    typeName = "sql_variant";
+                    break;
 
-                    // SQL_VARIANT
-                    case (byte)TdsDataType.Variant:
-                        if (pos + 4 > end) goto done;
-                        maxLen = (int)(payload[pos] | (payload[pos + 1] << 8) | (payload[pos + 2] << 16) | (payload[pos + 3] << 24));
-                        pos += 4;
-                        typeName = "sql_variant";
-                        break;
+                // CLR UDT (PLP)
+                case (byte)TdsDataType.Udt:
+                    if (pos + 2 > end) return false;
+                    maxLen = (ushort)(payload[pos] | (payload[pos + 1] << 8));
+                    pos += 2;
+                    // DB name
+                    if (pos + 1 > end) return false;
+                    { byte dbLen = payload[pos++]; pos += dbLen * 2; }
+                    // Schema name
+                    if (pos + 1 > end) return false;
+                    { byte schLen = payload[pos++]; pos += schLen * 2; }
+                    // Type name
+                    if (pos + 1 > end) return false;
+                    { byte tLen = payload[pos++]; pos += tLen * 2; }
+                    // Assembly qualified name (2-byte length)
+                    if (pos + 2 > end) return false;
+                    { ushort aLen = (ushort)(payload[pos] | (payload[pos + 1] << 8)); pos += 2 + aLen * 2; }
+                    typeName = "udt";
+                    break;
 
-                    // CLR UDT (PLP)
-                    case (byte)TdsDataType.Udt:
-                        if (pos + 2 > end) goto done;
-                        maxLen = (ushort)(payload[pos] | (payload[pos + 1] << 8));
-                        pos += 2;
-                        // DB name
-                        if (pos + 1 > end) goto done;
-                        { byte dbLen = payload[pos++]; pos += dbLen * 2; }
-                        // Schema name
-                        if (pos + 1 > end) goto done;
-                        { byte schLen = payload[pos++]; pos += schLen * 2; }
-                        // Type name
-                        if (pos + 1 > end) goto done;
-                        { byte tLen = payload[pos++]; pos += tLen * 2; }
-                        // Assembly qualified name (2-byte length)
-                        if (pos + 2 > end) goto done;
-                        { ushort aLen = (ushort)(payload[pos] | (payload[pos + 1] << 8)); pos += 2 + aLen * 2; }
-                        typeName = "udt";
-                        break;
+                // VECTOR type (0xF5): 2-byte maxlen (bytes, not dimensions) + 1 byte element type
+                case 0xF5:
+                    if (pos + 3 > end) return false;
+                    maxLen = (ushort)(payload[pos] | (payload[pos + 1] << 8));
+                    pos += 2;
+                    typeName = FormatVectorType(maxLen, payload[pos++]);
+                    break;
 
-                    // VECTOR type (0xF5): 2-byte maxlen (bytes, not dimensions) + 1 byte element type
-                    case 0xF5:
-                        if (pos + 3 > end) goto done;
-                        maxLen = (ushort)(payload[pos] | (payload[pos + 1] << 8));
-                        pos += 2;
-                        typeName = FormatVectorType(maxLen, payload[pos++]);
-                        break;
-
-                    default:
-                        // Unrecognized type byte — column data is misaligned
-                        goto done;
-                }
+                default:
+                    // Unrecognized type byte — column data is misaligned
+                    return false;
             }
-
-            // Column name: B_VARCHAR (1-byte char count + UTF-16LE)
-            string colName = "";
-            if (pos < end)
-            {
-                byte nameLen = payload[pos++];
-                if (pos + nameLen * 2 <= end)
-                {
-                    colName = Encoding.Unicode.GetString(payload, pos, nameLen * 2);
-                    pos += nameLen * 2;
-                }
-            }
-
-            columns.Add(new ColumnInfo
-            {
-                Name = colName,
-                TypeByte = typeByte,
-                TypeName = typeName,
-                MaxLength = maxLen,
-                Precision = precision,
-                Scale = scale
-            });
         }
 
+        if (pos > end) return false;
+        info = new ColumnInfo
+        {
+            TypeByte = typeByte, TypeName = typeName, MaxLength = maxLen,
+            Precision = precision, CodePage = codePage, Scale = scale
+        };
         return true;
-
-        done:
-        return false;
     }
 
     /// <summary>
@@ -409,20 +416,29 @@ public static class TdsColumnParser
     /// Returns column values as strings and the bytes consumed.
     /// </summary>
     public static (string?[] Values, int BytesConsumed) ReadRow(byte[] payload, int offset, int end, List<ColumnInfo> columns)
+        => ReadValues(payload, offset, end, columns, false);
+
+    public static (string?[] Values, int BytesConsumed) ReadNbcRow(byte[] payload, int offset, int end, List<ColumnInfo> columns)
+        => ReadValues(payload, offset, end, columns, true);
+
+    private static (string?[] Values, int BytesConsumed) ReadValues(byte[] payload, int offset, int end,
+        List<ColumnInfo> columns, bool compressed)
     {
         string?[] values = new string?[columns.Count];
-        int pos = offset;
+        int pos = offset + (compressed ? (columns.Count + 7) / 8 : 0);
+        if (pos > end) throw new InvalidDataException("Truncated null bitmap");
 
         for (int i = 0; i < columns.Count; i++)
         {
-            if (pos >= end) break;
+            if (compressed && (payload[offset + i / 8] & (1 << (i % 8))) != 0) continue;
+            if (pos >= end) goto done;
             var col = columns[i];
 
             int fixedLen = GetFixedLength(col.TypeByte);
             if (fixedLen >= 0)
             {
                 // Fixed-length type: read exactly fixedLen bytes
-                if (pos + fixedLen > end) break;
+                if (pos + fixedLen > end) goto done;
                 values[i] = DecodeFixedValue(payload, pos, col.TypeByte, fixedLen);
                 pos += fixedLen;
             }
@@ -448,7 +464,7 @@ public static class TdsColumnParser
                         byte len = payload[pos++];
                         if (len == 0)
                         {
-                            values[i] = "NULL";
+                            values[i] = null;
                         }
                         else
                         {
@@ -470,27 +486,8 @@ public static class TdsColumnParser
                         // For PLP (MAX) types maxLength is 0xFFFF
                         if (col.MaxLength == 0xFFFF || col.MaxLength == -1)
                         {
-                            // PLP format: 8 byte total length, then chunks (4-byte len + data), terminated by 0-length chunk
-                            if (pos + 8 > end) goto done;
-                            ulong plpLen = BitConverter.ToUInt64(payload, pos);
-                            pos += 8;
-                            if (plpLen == 0xFFFFFFFFFFFFFFFF)
-                            {
-                                values[i] = "NULL";
-                                break;
-                            }
-                            var plpData = new List<byte>();
-                            while (pos + 4 <= end)
-                            {
-                                uint chunkLen = BitConverter.ToUInt32(payload, pos);
-                                pos += 4;
-                                if (chunkLen == 0) break;
-                                if (pos + (int)chunkLen > end) goto done;
-                                for (int c = 0; c < (int)chunkLen; c++)
-                                    plpData.Add(payload[pos + c]);
-                                pos += (int)chunkLen;
-                            }
-                            values[i] = DecodeStringOrBinary(plpData.ToArray(), 0, plpData.Count, col.TypeByte);
+                            var data = WireValue.Plp(payload, ref pos, end);
+                            values[i] = data is null ? null : DecodeStringOrBinary(data, 0, data.Length, col.TypeByte, col.CodePage);
                         }
                         else
                         {
@@ -499,12 +496,12 @@ public static class TdsColumnParser
                             pos += 2;
                             if (len == 0xFFFF)
                             {
-                                values[i] = "NULL";
+                                values[i] = null;
                             }
                             else
                             {
                                 if (pos + len > end) goto done;
-                                values[i] = DecodeStringOrBinary(payload, pos, len, col.TypeByte);
+                                values[i] = DecodeStringOrBinary(payload, pos, len, col.TypeByte, col.CodePage);
                                 pos += len;
                             }
                         }
@@ -520,7 +517,7 @@ public static class TdsColumnParser
                         byte txtPtrLen = payload[pos++];
                         if (txtPtrLen == 0)
                         {
-                            values[i] = "NULL";
+                            values[i] = null;
                         }
                         else
                         {
@@ -529,8 +526,8 @@ public static class TdsColumnParser
                             if (pos + 4 > end) goto done;
                             int dataLen = payload[pos] | (payload[pos + 1] << 8) | (payload[pos + 2] << 16) | (payload[pos + 3] << 24);
                             pos += 4;
-                            if (pos + dataLen > end) goto done;
-                            values[i] = DecodeStringOrBinary(payload, pos, dataLen, col.TypeByte);
+                            if (dataLen < 0 || dataLen > end - pos) goto done;
+                            values[i] = DecodeStringOrBinary(payload, pos, dataLen, col.TypeByte, col.CodePage);
                             pos += dataLen;
                         }
                         break;
@@ -541,30 +538,13 @@ public static class TdsColumnParser
                     case (byte)TdsDataType.Json:
                     case (byte)TdsDataType.Udt:
                     {
-                        if (pos + 8 > end) goto done;
-                        ulong plpLen = BitConverter.ToUInt64(payload, pos);
-                        pos += 8;
-                        if (plpLen == 0xFFFFFFFFFFFFFFFF)
-                        {
-                            values[i] = "NULL";
-                            break;
-                        }
-                        var plpData = new List<byte>();
-                        while (pos + 4 <= end)
-                        {
-                            uint chunkLen = BitConverter.ToUInt32(payload, pos);
-                            pos += 4;
-                            if (chunkLen == 0) break;
-                            if (pos + (int)chunkLen > end) goto done;
-                            for (int c = 0; c < (int)chunkLen; c++)
-                                plpData.Add(payload[pos + c]);
-                            pos += (int)chunkLen;
-                        }
+                        var plpData = WireValue.Plp(payload, ref pos, end);
+                        if (plpData is null) break;
                         values[i] = col.TypeByte switch
                         {
-                            (byte)TdsDataType.Xml => Encoding.Unicode.GetString(plpData.ToArray()),
-                            (byte)TdsDataType.Json => Encoding.UTF8.GetString(plpData.ToArray()),
-                            _ => $"0x{Convert.ToHexString(plpData.ToArray())}"
+                            (byte)TdsDataType.Xml => Encoding.Unicode.GetString(plpData),
+                            (byte)TdsDataType.Json => Encoding.UTF8.GetString(plpData),
+                            _ => $"0x{Convert.ToHexString(plpData)}"
                         };
                         break;
                     }
@@ -577,12 +557,12 @@ public static class TdsColumnParser
                         pos += 4;
                         if (varLen == 0)
                         {
-                            values[i] = "NULL";
+                            values[i] = null;
                         }
                         else
                         {
-                            if (pos + varLen > end) goto done;
-                            values[i] = $"<sql_variant:{varLen}B>";
+                            if (varLen < 2 || varLen > end - pos) goto done;
+                            values[i] = DecodeVariant(payload, pos, varLen);
                             pos += varLen;
                         }
                         break;
@@ -597,7 +577,7 @@ public static class TdsColumnParser
                         pos += 2;
                         if (len == 0xFFFF)
                         {
-                            values[i] = "NULL";
+                            values[i] = null;
                         }
                         else
                         {
@@ -616,196 +596,30 @@ public static class TdsColumnParser
             }
         }
 
-        done:
         return (values, pos - offset);
+        done:
+        throw new InvalidDataException($"Incomplete or unsupported row at +0x{pos:X}");
     }
 
-    /// <summary>
-    /// Reads an NBCROW (0xD2) token's column values (null-bit-compressed).
-    /// </summary>
-    public static (string?[] Values, int BytesConsumed) ReadNbcRow(byte[] payload, int offset, int end, List<ColumnInfo> columns)
+    internal static string DecodeVariant(byte[] data, int start, int length)
     {
-        string?[] values = new string?[columns.Count];
-        int pos = offset;
-
-        // Null bitmap: ceil(colCount / 8) bytes
-        int bitmapBytes = (columns.Count + 7) / 8;
-        if (pos + bitmapBytes > end)
-            return (values, 0);
-
-        byte[] nullBitmap = new byte[bitmapBytes];
-        Array.Copy(payload, pos, nullBitmap, 0, bitmapBytes);
-        pos += bitmapBytes;
-
-        for (int i = 0; i < columns.Count; i++)
+        byte type = data[start];
+        int props = data[start + 1], p = start + 2 + props, n = length - 2 - props;
+        if (n < 0) throw new InvalidDataException("Invalid variant metadata");
+        if (GetFixedLength(type) == n) return DecodeFixedValue(data, p, type, n);
+        return type switch
         {
-            bool isNull = (nullBitmap[i / 8] & (1 << (i % 8))) != 0;
-            if (isNull)
-            {
-                values[i] = "NULL";
-                continue;
-            }
-
-            if (pos >= end) break;
-            var col = columns[i];
-
-            int fixedLen = GetFixedLength(col.TypeByte);
-            if (fixedLen >= 0)
-            {
-                if (pos + fixedLen > end) break;
-                values[i] = DecodeFixedValue(payload, pos, col.TypeByte, fixedLen);
-                pos += fixedLen;
-            }
-            else
-            {
-                // For NBC rows, nullable types still have their length prefix for non-null values
-                // but the null bitmap already tells us it's not null.
-                // Re-use the same logic as ReadRow for the value portion.
-                switch (col.TypeByte)
-                {
-                    case (byte)TdsDataType.IntN:
-                    case (byte)TdsDataType.BitN:
-                    case (byte)TdsDataType.FltN:
-                    case (byte)TdsDataType.MoneyN:
-                    case (byte)TdsDataType.DateTimeN:
-                    case (byte)TdsDataType.Guid:
-                    case (byte)TdsDataType.DecimalN:
-                    case (byte)TdsDataType.NumericN:
-                    case (byte)TdsDataType.DateN:
-                    case (byte)TdsDataType.TimeN:
-                    case (byte)TdsDataType.DateTime2N:
-                    case (byte)TdsDataType.DateTimeOffsetN:
-                    {
-                        if (pos >= end) goto done;
-                        byte len = payload[pos++];
-                        if (len == 0) { values[i] = "NULL"; break; }
-                        if (pos + len > end) goto done;
-                        values[i] = DecodeByteLenValue(payload, pos, len, col.TypeByte, col.Scale);
-                        pos += len;
-                        break;
-                    }
-
-                    case (byte)TdsDataType.BigChar:
-                    case (byte)TdsDataType.BigVarChar:
-                    case (byte)TdsDataType.NChar:
-                    case (byte)TdsDataType.NVarChar:
-                    case (byte)TdsDataType.BigBinary:
-                    case (byte)TdsDataType.BigVarBinary:
-                    {
-                        if (col.MaxLength == 0xFFFF || col.MaxLength == -1)
-                        {
-                            if (pos + 8 > end) goto done;
-                            ulong plpLen = BitConverter.ToUInt64(payload, pos);
-                            pos += 8;
-                            if (plpLen == 0xFFFFFFFFFFFFFFFF) { values[i] = "NULL"; break; }
-                            var plpData = new List<byte>();
-                            while (pos + 4 <= end)
-                            {
-                                uint chunkLen = BitConverter.ToUInt32(payload, pos);
-                                pos += 4;
-                                if (chunkLen == 0) break;
-                                if (pos + (int)chunkLen > end) goto done;
-                                for (int c = 0; c < (int)chunkLen; c++)
-                                    plpData.Add(payload[pos + c]);
-                                pos += (int)chunkLen;
-                            }
-                            values[i] = DecodeStringOrBinary(plpData.ToArray(), 0, plpData.Count, col.TypeByte);
-                        }
-                        else
-                        {
-                            if (pos + 2 > end) goto done;
-                            ushort len = (ushort)(payload[pos] | (payload[pos + 1] << 8));
-                            pos += 2;
-                            if (len == 0xFFFF) { values[i] = "NULL"; break; }
-                            if (pos + len > end) goto done;
-                            values[i] = DecodeStringOrBinary(payload, pos, len, col.TypeByte);
-                            pos += len;
-                        }
-                        break;
-                    }
-
-                    case (byte)TdsDataType.Text:
-                    case (byte)TdsDataType.NText:
-                    case (byte)TdsDataType.Image:
-                    {
-                        if (pos >= end) goto done;
-                        byte txtPtrLen = payload[pos++];
-                        if (txtPtrLen == 0) { values[i] = "NULL"; break; }
-                        pos += txtPtrLen + 8;
-                        if (pos + 4 > end) goto done;
-                        int dataLen = payload[pos] | (payload[pos + 1] << 8) | (payload[pos + 2] << 16) | (payload[pos + 3] << 24);
-                        pos += 4;
-                        if (pos + dataLen > end) goto done;
-                        values[i] = DecodeStringOrBinary(payload, pos, dataLen, col.TypeByte);
-                        pos += dataLen;
-                        break;
-                    }
-
-                    case (byte)TdsDataType.Xml:
-                    case (byte)TdsDataType.Json:
-                    case (byte)TdsDataType.Udt:
-                    {
-                        if (pos + 8 > end) goto done;
-                        ulong plpLen = BitConverter.ToUInt64(payload, pos);
-                        pos += 8;
-                        if (plpLen == 0xFFFFFFFFFFFFFFFF) { values[i] = "NULL"; break; }
-                        var plpData = new List<byte>();
-                        while (pos + 4 <= end)
-                        {
-                            uint chunkLen = BitConverter.ToUInt32(payload, pos);
-                            pos += 4;
-                            if (chunkLen == 0) break;
-                            if (pos + (int)chunkLen > end) goto done;
-                            for (int c = 0; c < (int)chunkLen; c++)
-                                plpData.Add(payload[pos + c]);
-                            pos += (int)chunkLen;
-                        }
-                        values[i] = col.TypeByte switch
-                        {
-                            (byte)TdsDataType.Xml => Encoding.Unicode.GetString(plpData.ToArray()),
-                            (byte)TdsDataType.Json => Encoding.UTF8.GetString(plpData.ToArray()),
-                            _ => $"0x{Convert.ToHexString(plpData.ToArray())}"
-                        };
-                        break;
-                    }
-
-                    case (byte)TdsDataType.Variant:
-                    {
-                        if (pos + 4 > end) goto done;
-                        int varLen = payload[pos] | (payload[pos + 1] << 8) | (payload[pos + 2] << 16) | (payload[pos + 3] << 24);
-                        pos += 4;
-                        if (varLen == 0) { values[i] = "NULL"; break; }
-                        if (pos + varLen > end) goto done;
-                        values[i] = $"<sql_variant:{varLen}B>";
-                        pos += varLen;
-                        break;
-                    }
-
-                    // VECTOR type (0xF5)
-                    case 0xF5:
-                    {
-                        if (pos + 2 > end) goto done;
-                        ushort len = (ushort)(payload[pos] | (payload[pos + 1] << 8));
-                        pos += 2;
-                        if (len == 0xFFFF) { values[i] = "NULL"; break; }
-                        if (pos + len > end) goto done;
-                        values[i] = DecodeVectorValue(payload, pos, len);
-                        pos += len;
-                        break;
-                    }
-
-                    default:
-                        values[i] = $"<unknown:0x{col.TypeByte:X2}>";
-                        goto done;
-                }
-            }
-        }
-
-        done:
-        return (values, pos - offset);
+            0x6A or 0x6C when props == 2 => WireValue.Decimal(data, p, n, data[start + 3]),
+            0xA7 or 0xAF or 0xE7 or 0xEF when props == 7 =>
+                DecodeStringOrBinary(data, p, n, type, WireValue.CodePage(data, start + 2)),
+            0xA5 or 0xAD => "0x" + Convert.ToHexString(data, p, n),
+            0x24 or 0x28 when n <= 16 => DecodeByteLenValue(data, p, (byte)n, type, 0),
+            0x29 or 0x2A or 0x2B when props == 1 && n <= 10 => DecodeTimeType(data, p, (byte)n, type, data[start + 2]),
+            _ => $"<sql_variant type=0x{type:X2} {n}B>"
+        };
     }
 
-    private static string DecodeFixedValue(byte[] buf, int pos, byte type, int len)
+    internal static string DecodeFixedValue(byte[] buf, int pos, byte type, int len)
     {
         return type switch
         {
@@ -815,11 +629,11 @@ public static class TdsColumnParser
             (byte)TdsDataType.Int2 => ((short)(buf[pos] | (buf[pos + 1] << 8))).ToString(),
             (byte)TdsDataType.Int4 => BitConverter.ToInt32(buf, pos).ToString(),
             (byte)TdsDataType.Int8 => BitConverter.ToInt64(buf, pos).ToString(),
-            (byte)TdsDataType.Flt4 => BitConverter.ToSingle(buf, pos).ToString("G"),
-            (byte)TdsDataType.Flt8 => BitConverter.ToDouble(buf, pos).ToString("G"),
-            (byte)TdsDataType.Money4 => (BitConverter.ToInt32(buf, pos) / 10000.0m).ToString("F4"),
+            (byte)TdsDataType.Flt4 => BitConverter.ToSingle(buf, pos).ToString("G", System.Globalization.CultureInfo.InvariantCulture),
+            (byte)TdsDataType.Flt8 => BitConverter.ToDouble(buf, pos).ToString("G", System.Globalization.CultureInfo.InvariantCulture),
+            (byte)TdsDataType.Money4 => (BitConverter.ToInt32(buf, pos) / 10000.0m).ToString("F4", System.Globalization.CultureInfo.InvariantCulture),
             (byte)TdsDataType.Money =>
-                ((((long)BitConverter.ToInt32(buf, pos) << 32) | (uint)BitConverter.ToInt32(buf, pos + 4)) / 10000.0m).ToString("F4"),
+                ((((long)BitConverter.ToInt32(buf, pos) << 32) | (uint)BitConverter.ToInt32(buf, pos + 4)) / 10000.0m).ToString("F4", System.Globalization.CultureInfo.InvariantCulture),
             (byte)TdsDataType.DateTim4 =>
                 new DateTime(1900, 1, 1).AddDays(BitConverter.ToUInt16(buf, pos))
                     .AddMinutes(BitConverter.ToUInt16(buf, pos + 2)).ToString("yyyy-MM-dd HH:mm"),
@@ -845,14 +659,14 @@ public static class TdsColumnParser
             (byte)TdsDataType.BitN => (buf[pos] != 0 ? "1" : "0"),
             (byte)TdsDataType.FltN => len switch
             {
-                4 => BitConverter.ToSingle(buf, pos).ToString("G"),
-                8 => BitConverter.ToDouble(buf, pos).ToString("G"),
+                4 => BitConverter.ToSingle(buf, pos).ToString("G", System.Globalization.CultureInfo.InvariantCulture),
+                8 => BitConverter.ToDouble(buf, pos).ToString("G", System.Globalization.CultureInfo.InvariantCulture),
                 _ => $"<fltN:{len}B>"
             },
             (byte)TdsDataType.MoneyN => len switch
             {
-                4 => (BitConverter.ToInt32(buf, pos) / 10000.0m).ToString("F4"),
-                8 => ((((long)BitConverter.ToInt32(buf, pos) << 32) | (uint)BitConverter.ToInt32(buf, pos + 4)) / 10000.0m).ToString("F4"),
+                4 => (BitConverter.ToInt32(buf, pos) / 10000.0m).ToString("F4", System.Globalization.CultureInfo.InvariantCulture),
+                8 => ((((long)BitConverter.ToInt32(buf, pos) << 32) | (uint)BitConverter.ToInt32(buf, pos + 4)) / 10000.0m).ToString("F4", System.Globalization.CultureInfo.InvariantCulture),
                 _ => $"<moneyN:{len}B>"
             },
             (byte)TdsDataType.DateTimeN => len switch
@@ -867,80 +681,30 @@ public static class TdsColumnParser
             (byte)TdsDataType.DateN when len == 3 =>
                 new DateTime(1, 1, 1).AddDays(buf[pos] | (buf[pos + 1] << 8) | (buf[pos + 2] << 16)).ToString("yyyy-MM-dd"),
             (byte)TdsDataType.DecimalN or (byte)TdsDataType.NumericN =>
-                DecodeDecimal(buf, pos, len, scale),
+                WireValue.Decimal(buf, pos, len, scale),
             (byte)TdsDataType.TimeN or (byte)TdsDataType.DateTime2N or (byte)TdsDataType.DateTimeOffsetN =>
                 DecodeTimeType(buf, pos, len, type, scale),
             _ => $"<0x{type:X2}:{len}B>"
         };
     }
 
-    private static string DecodeDecimal(byte[] buf, int pos, byte len, byte scale)
+    internal static string DecodeTimeType(byte[] buf, int pos, byte len, byte type, byte scale)
     {
-        if (len < 1) return "<decimal:0B>";
-        byte sign = buf[pos];
-        // Remaining bytes are the integer value in little-endian
-        int intBytes = len - 1;
-        if (intBytes <= 0) return sign == 0 ? "-0" : "0";
-
-        // Build a 128-bit integer from little-endian bytes
-        decimal result = 0;
-        decimal multiplier = 1;
-        for (int i = 0; i < intBytes && i < 16; i++)
-        {
-            result += buf[pos + 1 + i] * multiplier;
-            multiplier *= 256;
-        }
-
-        // Apply scale
-        for (int i = 0; i < scale; i++)
-            result /= 10m;
-
-        if (sign == 0) result = -result;
-        return result.ToString();
-    }
-
-    private static string DecodeTimeType(byte[] buf, int pos, byte len, byte type, byte scale)
-    {
-        try
-        {
-            int timeBytes = scale <= 2 ? 3 : scale <= 4 ? 4 : 5;
-
-            if (type == (byte)TdsDataType.TimeN)
-            {
-                long ticks = ReadTimeValue(buf, pos, timeBytes);
-                var ts = TimeSpan.FromTicks(ticks * (long)Math.Pow(10, 7 - scale));
-                return ts.ToString(@"hh\:mm\:ss") + (scale > 0 ? "." + ts.ToString("fffffff")[..scale] : "");
-            }
-
-            if (type == (byte)TdsDataType.DateTime2N)
-            {
-                long ticks = ReadTimeValue(buf, pos, timeBytes);
-                int datePos = pos + timeBytes;
-                if (datePos + 3 > pos + len) return $"<datetime2:{len}B>";
-                int days = buf[datePos] | (buf[datePos + 1] << 8) | (buf[datePos + 2] << 16);
-                var dt = new DateTime(1, 1, 1).AddDays(days).Add(TimeSpan.FromTicks(ticks * (long)Math.Pow(10, 7 - scale)));
-                return dt.ToString("yyyy-MM-dd HH:mm:ss") + (scale > 0 ? "." + dt.ToString("fffffff")[..scale] : "");
-            }
-
-            if (type == (byte)TdsDataType.DateTimeOffsetN)
-            {
-                long ticks = ReadTimeValue(buf, pos, timeBytes);
-                int datePos = pos + timeBytes;
-                if (datePos + 5 > pos + len) return $"<dto:{len}B>";
-                int days = buf[datePos] | (buf[datePos + 1] << 8) | (buf[datePos + 2] << 16);
-                short offsetMin = BitConverter.ToInt16(buf, datePos + 3);
-                var dt = new DateTime(1, 1, 1).AddDays(days).Add(TimeSpan.FromTicks(ticks * (long)Math.Pow(10, 7 - scale)));
-                var dto = new DateTimeOffset(dt, TimeSpan.FromMinutes(offsetMin));
-                return dto.ToString("yyyy-MM-dd HH:mm:ss") + (scale > 0 ? "." + dto.ToString("fffffff")[..scale] : "") +
-                       dto.ToString(" zzz");
-            }
-        }
-        catch
-        {
-            // Fall through
-        }
-
-        return $"<time-type:0x{type:X2}:{len}B>";
+        int width = scale <= 2 ? 3 : scale <= 4 ? 4 : 5;
+        int expected = width + (type switch { 0x29 => 0, 0x2A => 3, _ => 5 });
+        if (scale > 7 || len != expected) throw new InvalidDataException("Invalid temporal scale or length");
+        long ticks = ReadTimeValue(buf, pos, width) * (long)Math.Pow(10, 7 - scale);
+        if (ticks >= TimeSpan.TicksPerDay) throw new InvalidDataException("Time outside day");
+        string clock = "HH:mm:ss" + (scale == 0 ? "" : "." + new string('f', scale));
+        var culture = System.Globalization.CultureInfo.InvariantCulture;
+        if (type == 0x29) return new DateTime(ticks).ToString(clock, culture);
+        int p = pos + width;
+        int days = buf[p] | buf[p + 1] << 8 | buf[p + 2] << 16;
+        var instant = DateTime.MinValue.AddDays(days).AddTicks(ticks);
+        string format = "yyyy-MM-dd " + clock;
+        if (type == 0x2A) return instant.ToString(format, culture);
+        var offset = TimeSpan.FromMinutes(BitConverter.ToInt16(buf, p + 3));
+        return new DateTimeOffset(instant, TimeSpan.Zero).ToOffset(offset).ToString(format + " zzz", culture);
     }
 
     private static long ReadTimeValue(byte[] buf, int pos, int byteCount)
@@ -951,14 +715,14 @@ public static class TdsColumnParser
         return val;
     }
 
-    private static string DecodeStringOrBinary(byte[] buf, int pos, int len, byte type)
+    private static string DecodeStringOrBinary(byte[] buf, int pos, int len, byte type, int page)
     {
         return type switch
         {
             (byte)TdsDataType.NChar or (byte)TdsDataType.NVarChar or (byte)TdsDataType.NText =>
                 Encoding.Unicode.GetString(buf, pos, len),
             (byte)TdsDataType.BigChar or (byte)TdsDataType.BigVarChar or (byte)TdsDataType.Text =>
-                Encoding.UTF8.GetString(buf, pos, len),  // Approximation; actual codepage depends on collation
+                WireValue.Text(buf.AsSpan(pos, len), page),
             _ => len <= 64
                 ? $"0x{Convert.ToHexString(buf, pos, len)}"
                 : $"0x{Convert.ToHexString(buf, pos, 64)}... ({len}B)"
@@ -1000,7 +764,7 @@ public static class TdsColumnParser
             var values = new float[dimensions];
             for (int i = 0; i < dimensions; i++)
                 values[i] = BitConverter.ToSingle(buf, pos + 8 + i * 4);
-            return $"[{string.Join(", ", values.Select(v => v.ToString("G")))}]";
+            return $"[{string.Join(", ", values.Select(v => v.ToString("G", System.Globalization.CultureInfo.InvariantCulture)))}]";
         }
 
         if (elementType == 0x01 && dataBytes == dimensions * sizeof(short))
@@ -1008,7 +772,7 @@ public static class TdsColumnParser
             var values = new Half[dimensions];
             for (int i = 0; i < dimensions; i++)
                 values[i] = BitConverter.ToHalf(buf, pos + 8 + i * 2);
-            return $"[{string.Join(", ", values.Select(v => v.ToString("G")))}]";
+            return $"[{string.Join(", ", values.Select(v => v.ToString("G", System.Globalization.CultureInfo.InvariantCulture)))}]";
         }
 
         return dataBytes <= 64
@@ -1065,13 +829,18 @@ public static class TdsColumnParser
     /// </summary>
     public static IEnumerable<string> FormatResultSetTable(List<ColumnInfo> columns, List<string?[]> rows)
     {
+        rows = rows.Select(r => r.Select<string?, string?>(v => v switch
+        {
+            null => "NULL", "NULL" => "\"NULL\"", "" => "\"\"",
+            _ => v.Length > 120 ? v[..90] + $"…({v.Length} chars)…" + v[^10..] : v
+        }).ToArray()).ToList();
         if (columns.Count == 0) yield break;
 
         // Compute column widths — no truncation
         int[] widths = new int[columns.Count];
         for (int i = 0; i < columns.Count; i++)
         {
-            widths[i] = Math.Max(columns[i].Name.Length, columns[i].TypeName.Length);
+            widths[i] = Math.Max(columns[i].Name.Length, columns[i].SqlType.Length);
             foreach (var row in rows)
             {
                 if (i < row.Length && row[i] is not null)
@@ -1094,7 +863,7 @@ public static class TdsColumnParser
         sb.Clear().Append("  | ");
         for (int i = 0; i < columns.Count; i++)
         {
-            sb.Append(Pad(columns[i].TypeName, widths[i]));
+            sb.Append(Pad(columns[i].SqlType, widths[i]));
             if (i < columns.Count - 1) sb.Append(" | ");
         }
         sb.Append(" |");

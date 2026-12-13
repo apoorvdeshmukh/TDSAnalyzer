@@ -102,8 +102,8 @@ dotnet build
 Or publish a self-contained executable:
 
 ```bash
-dotnet publish -c Release -r linux-x64 --self-contained
-dotnet publish -c Release -r win-x64 --self-contained
+dotnet publish TDSAnalyzer.csproj -c Release -r linux-x64 --self-contained
+dotnet publish TDSAnalyzer.csproj -c Release -r win-x64 --self-contained
 ```
 
 ---
@@ -117,7 +117,9 @@ Options:
   --listen-port <port>   Port to listen on (default: 11433)
   --server <host>        Target SQL Server hostname or IP (default: localhost)
   --server-port <port>   Target SQL Server port (default: 1433)
-  --verbose, -v          Show detailed TDS token information
+  --format <view>        tree (default), timeline or exchange
+  --loopback             Restrict proxy to IPv4 loopback
+  --verbose, -v          Compatibility flag
   --hex                  Show hex dump of each packet payload
   --dump <filepath>      Write per-connection binary dumps (e.g. capture_001.tdscap)
   --log <filepath>       Write human-readable logs.
@@ -189,68 +191,70 @@ Server=localhost,11433;Database=MyDb;User Id=sa;Password=Secret;Encrypt=false;
 
 ---
 
-## Example Output
+## Output formats
 
-```
-[INFO] TDSAnalyzer listening on port 11433
-[INFO] Forwarding to sqlserver.local:1433
-[INFO] Press Ctrl+C to stop.
+The default `--format tree` shows the packet header, token offsets in the assembled payload, row previews and completion status. `--format timeline` gives one line per packet. `--format exchange` groups SQL, parameters and results using a request label per connection and logical session. Apply the same flags to the proxy or to `--read`. `--verbose` remains accepted for existing scripts. `--hex` adds payload bytes. Use `--loopback` to restrict a local proxy to IPv4 loopback.
 
-[14:32:00.001] New connection from 127.0.0.1:52341
-[14:32:00.012] CLIENT → SERVER | Type: PreLogin (0x12) | Status: EOM | Length: 47 | SPID: 0 | PacketID: 0
-[14:32:00.034] SERVER → CLIENT | Type: PreLogin (0x12) | Status: EOM | Length: 47 | SPID: 0 | PacketID: 0
-[14:32:00.045] CLIENT → SERVER | Type: Login7 (0x10) | Status: EOM | Length: 192 | SPID: 0 | PacketID: 1
-[14:32:00.067] SERVER → CLIENT | Type: Tabular Result (0x04) | Status: EOM | Length: 64 | SPID: 52 | PacketID: 1
-  Token: ENVCHANGE (0xE3) | ChangeType: 0x01 | Length: 12
-  Token: LOGINACK (0xAD) — login acknowledged | Length: 31
-  Token: DONE (0xFD) | Status: 0x0000 | CurCmd: 0x0000 | RowCount: 0
-[14:32:01.123] CLIENT → SERVER | Type: RPC Request (0x03) | Status: EOM | Length: 256
-  RPC: sp_prepexec | Handle: @handle (output)
-  SQL: INSERT INTO VectorTable (VectorData) VALUES (@VectorData)
-    @handle int OUTPUT = NULL
-    @VectorData vector(6) = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
-[14:32:01.456] SERVER → CLIENT | Type: Tabular Result (0x04) | Status: EOM | Length: 512 | SPID: 52
-  Token: DONEINPROC (0xFF) | Status: 0x0031 | CurCmd: 0x00C3 | RowCount: 1
-  Token: RETURNSTATUS (0x79) | Value: 0
-  Token: DONEPROC (0xFE) | Status: 0x0000 | CurCmd: 0x0000 | RowCount: 0
-[14:32:02.000] Connection closed: 127.0.0.1:52341
+```sh
+dotnet run -- --read tests/Unit/Fixtures/int42.tdscap
+dotnet run -- --read capture_001.tdscap --format timeline
+dotnet run -- --loopback --server localhost --tls --server-cert server.pem --format exchange
 ```
 
----
+**Protocol tree** (abbreviated)
 
-## Project Structure
-
-```
-TDSAnalyzer/
-├── Program.cs                  # Entry point, CLI argument parsing, graceful shutdown
-├── TDSAnalyzer.csproj          # .NET 8 project file
-├── Proxy/
-│   ├── TcpProxy.cs             # TCP proxy: accepts connections, forwards bidirectionally,
-│   │                          # sequence-ordered per-connection logging, TLS interception flow
-│   ├── TlsSupport.cs           # Proxy certificate generation/loading, SQL Server cert pinning
-│   ├── TdsHandshakeStream.cs   # Wraps TLS handshake records in TDS packets (TDS 7.x)
-│   ├── DumpReader.cs           # Offline .tdscap file reader
-│   └── PcapReader.cs           # Offline Wireshark .pcap / .pcapng reader + TCP reassembly
-└── Tds/
-    ├── TdsPacketHeader.cs      # 8-byte TDS packet header parsing
-    ├── TdsPacketType.cs        # Packet type enum and display names
-    ├── TdsMessageAssembler.cs  # Multi-packet message reassembly
-    ├── TdsTokenParser.cs       # Token stream + RPC + Login7 + PreLogin parsing
-    └── TdsColumnParser.cs      # COLMETADATA / ROW / NBCROW decoding, table display
+```text
+[05:30:00.000] #1 SERVER --> CLIENT  Tabular Result  1 row  41 B
+  ├─ Header  0x04  0x01 (EOM)  SPID 0  Packet 1
+  │  +0000  14 B  Token: COLMETADATA (0x81) — 1 column(s): x (0x26 int)
+  │  +000E  6 B  ROW
+  │    | x    |
+  │    | int  |
+  │    |------|
+  │    | 42   |
+  │  +0014  13 B  Token: DONE (0xFD) | Status: 0x0010 (DONE_COUNT) | CurCmd: 0x00C1 | RowCount: 1
+  └─ End of message
 ```
 
----
+**Timeline**
+
+```text
+[05:30:00.000] #1 SERVER --> CLIENT  Tabular Result  1 row  41 B  DONE count=1
+```
+
+**Exchange** (abbreviated)
+
+```text
+[05:30:00.000] #1 CLIENT --> SERVER  Q0001  SQL Batch
+    SQL: SELECT 42 AS x
+[05:30:00.001] #2 SERVER --> CLIENT  Q0001  Tabular Result  1 row
+    | x    |
+    | int  |
+    |------|
+    | 42   |
+```
+
+Packet length includes the header. Token offsets start at zero within the assembled payload. A valid zero count differs from `unavailable` when DONE_COUNT is clear. Table previews show up to 20 rows at a time. Full captures can include secrets.
+
+## Testing and development
+
+```sh
+dotnet test tests/Unit -c Release
+```
+
+The executable uses the .NET 8 runtime only. Test projects have independent package references. See [TESTING.md](TESTING.md) for the 24-token inventory and the opt-in SQL Server matrix. [ARCHITECTURE.md](ARCHITECTURE.md) describes the decoder, TLS forwarding and known limits.
+
 
 ## Dump File Format
 
-When `--dump <filepath>` is used, each captured packet is written as:
+When `--dump <filepath>` is used, each stream read is written as:
 
 | Field | Size | Description |
 |---|---|---|
 | Timestamp | 8 bytes | Unix time in milliseconds (big-endian) |
 | Direction | 1 byte | `0x00` = Client→Server, `0x01` = Server→Client |
-| Length | 4 bytes | Packet length in bytes (big-endian) |
-| Raw bytes | `Length` bytes | Full TDS packet including 8-byte header |
+| Length | 4 bytes | Chunk length in bytes (big-endian) |
+| Raw bytes | `Length` bytes | Stream chunk, possibly partial or multiple packets |
 
 ---
 

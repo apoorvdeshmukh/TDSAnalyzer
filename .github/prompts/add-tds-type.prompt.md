@@ -12,23 +12,7 @@ Add support for parsing a new SQL Server data type in the TDS protocol analyzer.
 
 2. **Add constant to `TdsDataType` enum** in `Tds/TdsColumnParser.cs` with the hex byte value and a comment naming the type.
 
-3. **Add COLMETADATA parsing** in `TdsColumnParser.TryParseColumns()` — add a `case` for the new type byte that reads TYPE_INFO fields (maxlength, precision, scale, collation as appropriate) and sets `typeName`.
-
-4. **Add ROW value reading** in `TdsColumnParser.ReadRow()` — add a `case` that reads the actual row value (respecting the type's encoding: fixed bytes, 1-byte length prefix, 2-byte length prefix, PLP, etc.) and converts to a display string.
-
-5. **Add NBCROW value reading** in `TdsColumnParser.ReadNbcRow()` — same as ROW but skips NULL columns (already handled by the null bitmap). The non-null reading logic should match the ROW case.
-
-6. **Add RPC parameter / RETURNVALUE parsing** in `TdsTokenParser.TryReadTypedValue()` (called by `TryReadRpcParam()` and by the RETURNVALUE token) — add a `case` that reads the TYPE_INFO for this type and then reads the value from the wire. Name the type the same way `TryParseColumns()` does.
-
-7. **Test** — Run the proxy against a SQL Server that uses this type. Verify both RPC parameters (sp_executesql/sp_prepexec with the type as a parameter) and result set columns (SELECT returning the type) decode correctly. Use `--verbose --dump capture --log capture` flags.
-
-## Checklist
-
-- [ ] `TdsDataType` enum entry added
-- [ ] `TryParseColumns()` case added (COLMETADATA)
-- [ ] `ReadRow()` case added
-- [ ] `ReadNbcRow()` case added
-- [ ] `TryReadTypedValue()` case added (RPC params + RETURNVALUE)
-- [ ] Bounds checking (`if (pos + N > end)`) before every read
-- [ ] Display value is human-readable (not raw hex unless binary type)
-- [ ] Tested with real SQL Server traffic
+3. Add TYPE_INFO to TdsColumnParser.TryTypeInfo. Add SQL declaration formatting to ColumnInfo.SqlType.
+4. Implement one scalar decoder in ReadValues or WireValue. Cover ROW, NBCROW, RPC and RETURNVALUE where legal. Keep null, empty and literal NULL distinct. Test a following field and fragmented data.
+5. Add typed assertions and a renderer test to tests/Unit. Use synthetic data only. Add a driver case to tests/E2E when the encoding depends on negotiation.
+6. Run the offline tests, document integration results and update TESTING.md and the protocol instructions.

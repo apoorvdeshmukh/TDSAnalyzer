@@ -16,81 +16,57 @@ public sealed class TdsMessageAssembler
     private readonly MemoryStream _payloadBuffer = new();
     private long _messageBytes;
     private bool _assembling;
+    public bool Pending => _assembling;
 
     /// <summary>
     /// Feeds a single TDS packet into the assembler.
     /// Returns parsed output lines if the message is complete (EOM), or empty if still assembling.
     /// </summary>
-    public IEnumerable<string> ProcessPacket(TdsPacketHeader header, byte[] buffer, int payloadOffset, int payloadLength)
+    public IEnumerable<string> ProcessPacket(TdsPacketHeader header, byte[] buffer, int payloadOffset, int payloadLength, TdsSession? session = null)
     {
-        // Assemble multi-packet messages: Tabular Result (token stream),
-        // RPC Request, SQL Batch, and Bulk Load can all span multiple TDS packets.
-        if (header.Type == (byte)TdsPacketType.TabularResult
-            || header.Type == (byte)TdsPacketType.RpcRequest
-            || header.Type == (byte)TdsPacketType.SqlBatch
-            || header.Type == (byte)TdsPacketType.BulkLoad)
+        if (_assembling && _currentType != header.Type)
         {
-            if (!_assembling || _currentType != header.Type)
-            {
-                _payloadBuffer.SetLength(0);
-                _messageBytes = 0;
-                _currentType = header.Type;
-                _assembling = true;
-            }
-
-            _messageBytes += payloadLength;
-            if (header.Type == (byte)TdsPacketType.BulkLoad && _messageBytes > MaxBulkLoadDecodeBytes)
-                _payloadBuffer.SetLength(0); // too large to decode: keep only the running byte count
-            else if (payloadLength > 0)
-                _payloadBuffer.Write(buffer, payloadOffset, payloadLength);
-
-            if (header.IsEndOfMessage)
-            {
-                _assembling = false;
-                byte[] fullPayload = _payloadBuffer.ToArray();
-                _payloadBuffer.SetLength(0);
-
-                if (header.Type == (byte)TdsPacketType.BulkLoad)
-                    return ParseBulkLoad(fullPayload, _messageBytes);
-
-                if (header.Type == (byte)TdsPacketType.TabularResult)
-                {
-                    // The server's PreLogin response is also delivered in a Type=0x04
-                    // (Tabular Result) packet per MS-TDS §2.2.4.2, but the payload is a
-                    // PreLogin option list, not a token stream. Detect this by content:
-                    // every real token byte is >= 0x78, so a leading 0x00–0x07 (PreLogin
-                    // option type) or 0x14–0x17 (TLS record content type) means the
-                    // payload should be parsed as PreLogin, not as tokens.
-                    if (fullPayload.Length > 0)
-                    {
-                        byte first = fullPayload[0];
-                        if ((first >= 0x00 && first <= 0x07) || (first >= 0x14 && first <= 0x17))
-                            return TdsTokenParser.ParsePreLogin(fullPayload, 0, fullPayload.Length);
-                    }
-                    return TdsTokenParser.ParseTabularResult(fullPayload, 0, fullPayload.Length);
-                }
-
-                // Build a synthetic header so ParseSinglePacket sees the full assembled length
-                var assembledHeader = new TdsPacketHeader
-                {
-                    Type = header.Type,
-                    Status = header.Status,
-                    Length = (ushort)Math.Min(fullPayload.Length + TdsPacketHeader.HeaderSize, ushort.MaxValue),
-                    Spid = header.Spid,
-                    PacketId = header.PacketId,
-                    Window = header.Window
-                };
-                return ParseSinglePacket(assembledHeader, fullPayload, 0, fullPayload.Length);
-            }
-
-            // Not EOM yet — still assembling
-            return Enumerable.Empty<string>();
+            _assembling = false;
+            _payloadBuffer.SetLength(0);
+            throw new InvalidDataException("Packet type changed before EOM");
         }
 
-        // Non-Tabular-Result packets: parse immediately (they don't span packets)
+        if (!_assembling && header.IsEndOfMessage && payloadOffset == 0 && payloadLength == buffer.Length)
+            return Decode(header, buffer, payloadLength, session);
+
+        if (!_assembling)
+        {
+            _currentType = header.Type;
+            _messageBytes = 0;
+            _assembling = true;
+        }
+
+        _messageBytes += payloadLength;
+        int limit = header.Type == (byte)TdsPacketType.BulkLoad ? MaxBulkLoadDecodeBytes : 64 * 1024 * 1024;
+        if (_messageBytes <= limit) _payloadBuffer.Write(buffer, payloadOffset, payloadLength);
+        else _payloadBuffer.SetLength(0);
+        if (!header.IsEndOfMessage) return [];
+
         _assembling = false;
+        byte[] payload = _payloadBuffer.ToArray();
         _payloadBuffer.SetLength(0);
-        return ParseSinglePacket(header, buffer, payloadOffset, payloadLength);
+        if (_payloadBuffer.Capacity > MaxBulkLoadDecodeBytes) _payloadBuffer.Capacity = 0;
+        if (_messageBytes > limit && header.Type != (byte)TdsPacketType.BulkLoad)
+            return [$"[message exceeds {limit} B, {_messageBytes} B skipped]"];
+        return Decode(header, payload, _messageBytes, session);
+    }
+
+    private static IEnumerable<string> Decode(TdsPacketHeader header, byte[] data, long size, TdsSession? session)
+    {
+        return (TdsPacketType)header.Type switch
+        {
+            TdsPacketType.BulkLoad => ParseBulkLoad(data, size),
+            // Responses to PRELOGIN and encapsulated TLS can use packet type 04.
+            TdsPacketType.TabularResult when data.Length > 0 && data[0] is <= 7 or >= 0x14 and <= 0x17
+                => TdsTokenParser.ParsePreLogin(data, 0, data.Length),
+            TdsPacketType.TabularResult => TdsTokenParser.ParseTabularResult(data, 0, data.Length, session),
+            _ => ParseSinglePacket(header, data, 0, data.Length)
+        };
     }
 
     /// <summary>
