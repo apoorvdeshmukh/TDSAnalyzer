@@ -3,8 +3,8 @@
 set -euo pipefail
 
 case "${SERVER:-2025}" in
-    2025) major=17; digest=aae5822b8217fb1d232c961528e30bdde30e08bc486995d90448b437db830450 ;;
-    2022) major=16; digest=f30bcdd9ede0bc9edcea5423ce88a9aa1d67dd9ff91d0fd69b137a902b27acbb ;;
+    2025) major=17; digest=9f07099847fb885aba664fc1f1c52f7a2eea317a1ae8fd4519f7a716823f7c0e ;; # CU9-GDR1 Ubuntu 22.04
+    2022) major=16; digest=aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff ;; # CU28-GDR1 Ubuntu 22.04
     *) exit 2 ;;
 esac
 sql=mcr.microsoft.com/mssql/server@sha256:$digest
