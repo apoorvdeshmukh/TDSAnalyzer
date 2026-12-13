@@ -226,3 +226,5 @@ This file is auto-loaded when editing any file under `Tds/`. When making protoco
 - **Wire format correction** → update the relevant section and add to Common Mistakes if the old assumption is a likely pitfall.
 
 See also: `.github/copilot-instructions.md` § Documentation Maintenance for the full list of files to keep in sync.
+
+Keep independent wire encoders in tests/Unit/SqlValue.cs and TdsMessageBuilder.cs. Express test inputs as SQL values or named tokens. Confirm driver-dependent behavior with read-only SQL in tests/E2E. Never commit packet captures or encoded packet strings.

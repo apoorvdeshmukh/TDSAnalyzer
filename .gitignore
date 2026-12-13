@@ -45,6 +45,8 @@ TestResults/
 # Log files (per-connection output from --log)
 *.txt
 
-!tests/Unit/Fixtures/*.tdscap
+*.hex
+*.pcap
+*.pcapng
 *.pem
 *.pfx

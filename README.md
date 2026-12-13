@@ -196,7 +196,7 @@ Server=localhost,11433;Database=MyDb;User Id=sa;Password=Secret;Encrypt=false;
 The default `--format tree` shows the packet header, token offsets in the assembled payload, row previews and completion status. `--format timeline` gives one line per packet. `--format exchange` groups SQL, parameters and results using a request label per connection and logical session. Apply the same flags to the proxy or to `--read`. `--verbose` remains accepted for existing scripts. `--hex` adds payload bytes. Use `--loopback` to restrict a local proxy to IPv4 loopback.
 
 ```sh
-dotnet run -- --read tests/Unit/Fixtures/int42.tdscap
+dotnet run -- --read capture_001.tdscap
 dotnet run -- --read capture_001.tdscap --format timeline
 dotnet run -- --loopback --server localhost --tls --server-cert server.pem --format exchange
 ```
@@ -242,7 +242,7 @@ Packet length includes the header. Token offsets start at zero within the assemb
 dotnet test tests/Unit -c Release
 ```
 
-The executable uses the .NET 8 runtime only. Test projects have independent package references. See [TESTING.md](TESTING.md) for the 24-token inventory and the opt-in SQL Server matrix. [ARCHITECTURE.md](ARCHITECTURE.md) describes the decoder, TLS forwarding and known limits.
+The executable uses the .NET 8 runtime only. Test projects have independent package references. See [TESTING.md](TESTING.md) for the 24-token inventory and the SQL Server matrix. PRs exercise SQL Server 2025 in a disposable container. Extended JDBC and version checks run on demand. See [CONTRIBUTING.md](CONTRIBUTING.md) for a typed test example. [ARCHITECTURE.md](ARCHITECTURE.md) describes the decoder, TLS forwarding and known limits.
 
 
 ## Dump File Format
