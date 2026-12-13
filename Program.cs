@@ -1,3 +1,4 @@
+using TDSAnalyzer.Tds;
 using TDSAnalyzer.Proxy;
 
 Console.OutputEncoding = System.Text.Encoding.UTF8;
@@ -6,6 +7,7 @@ Console.OutputEncoding = System.Text.Encoding.UTF8;
 int listenPort = 11433;
 string serverHost = "localhost";
 int serverPort = 1433;
+bool loopback = false;
 bool verbose = false;
 bool hexDump = false;
 string? dumpFile = null;
@@ -23,6 +25,9 @@ for (int i = 0; i < args.Length; i++)
 {
     switch (args[i])
     {
+        case "--loopback":
+            loopback = true;
+            break;
         case "--listen-port" when i + 1 < args.Length:
             if (!int.TryParse(args[++i], out listenPort))
             {
@@ -39,6 +44,14 @@ for (int i = 0; i < args.Length; i++)
                 Console.Error.WriteLine($"Invalid server port value: '{args[i]}'");
                 return 1;
             }
+            break;
+        case "--format":
+            if (++i >= args.Length || !Enum.TryParse<TraceFormat>(args[i], true, out var format) || !Enum.IsDefined(format))
+            {
+                Console.Error.WriteLine("Expected --format tree, timeline or exchange");
+                return 1;
+            }
+            TraceRenderer.Format = format;
             break;
         case "--verbose":
         case "-v":
@@ -205,6 +218,7 @@ if (tlsIntercept)
 var proxy = new TdsProxy(
     new ProxyOptions
     {
+        ListenAddress = loopback ? System.Net.IPAddress.Loopback : System.Net.IPAddress.Any,
         ListenPort = listenPort,
         ServerHost = serverHost,
         ServerPort = serverPort,
@@ -242,10 +256,12 @@ static void PrintUsage()
           TDSAnalyzer [options]
 
         Options:
+          --loopback             Accept only local IPv4 connections
           --listen-port <port>   Port to listen on (default: 11433)
           --server <host>        Target SQL Server hostname or IP (default: localhost)
           --server-port <port>   Target SQL Server port (default: 1433)
-          --verbose, -v          Show detailed TDS token information
+          --format <view>        tree (default), timeline or exchange
+          --verbose, -v          Compatibility flag (tree is now the default)
           --hex                  Show hex dump of each packet payload
           --dump <filepath>      Write per-connection dump files (e.g. capture_001.tdscap)
           --log <filepath>       Write human-readable logs. In proxy mode this becomes

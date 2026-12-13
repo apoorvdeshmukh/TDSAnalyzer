@@ -21,6 +21,7 @@ public enum PacketDirection
 /// </summary>
 public sealed class ProxyOptions
 {
+    public IPAddress ListenAddress { get; init; } = IPAddress.Any;
     public int ListenPort { get; init; } = 11433;
     public string ServerHost { get; init; } = "localhost";
     public int ServerPort { get; init; } = 1433;
@@ -72,7 +73,7 @@ sealed class ConnectionLogger : IDisposable
     private static readonly object _consoleLock = new();
     private int _sequenceCounter;
     private int _nextExpected = 1;
-    private readonly SortedDictionary<int, IReadOnlyList<string>> _pending = new();
+    private readonly SortedDictionary<int, IEnumerable<string>> _pending = new();
 
     public ConnectionLogger(string? logPath)
     {
@@ -129,26 +130,15 @@ sealed class ConnectionLogger : IDisposable
     /// Empty <paramref name="lines"/> still advances the sequence (used when a
     /// <c>ReadAsync</c> produced no complete TDS packet).
     /// </summary>
-    public void WriteOrdered(int sequence, IReadOnlyList<string> lines)
+    public void WriteOrdered(int sequence, IEnumerable<string> lines)
     {
         lock (_lock)
         {
             _pending[sequence] = lines;
             while (_pending.TryGetValue(_nextExpected, out var ready))
             {
-                // Hold the process-wide console lock for the duration of this
-                // block so other connections' blocks cannot wedge in between
-                // our header line and its body lines.
-                lock (_consoleLock)
-                {
-                    foreach (var line in ready)
-                        Console.WriteLine(line);
-                }
-                if (_writer is not null)
-                {
-                    foreach (var line in ready)
-                        _writer.WriteLine(line);
-                }
+                // Correlate exchanges in arrival order, even if a reply was decoded first.
+                WriteLines(ready);
                 _pending.Remove(_nextExpected);
                 _nextExpected++;
             }
@@ -164,19 +154,7 @@ sealed class ConnectionLogger : IDisposable
     {
         lock (_lock)
         {
-            foreach (var kvp in _pending)
-            {
-                lock (_consoleLock)
-                {
-                    foreach (var line in kvp.Value)
-                        Console.WriteLine(line);
-                }
-                if (_writer is not null)
-                {
-                    foreach (var line in kvp.Value)
-                        _writer.WriteLine(line);
-                }
-            }
+            foreach (var lines in _pending.Values) WriteLines(lines);
             _pending.Clear();
             _nextExpected = _sequenceCounter + 1;
         }
@@ -195,6 +173,7 @@ public sealed class TdsProxy
 
     private readonly ProxyOptions _options;
     private TcpListener? _listener;
+    public int BoundPort => ((IPEndPoint)_listener!.LocalEndpoint).Port;
     private readonly CancellationToken _cancellationToken;
     private int _connectionCounter;
     private X509Certificate2? _proxyCert;
@@ -204,17 +183,12 @@ public sealed class TdsProxy
     private sealed record ConnectionContext(string ConnTag, FileStream? DumpStream, SemaphoreSlim? DumpLock, ConnectionLogger Log);
 
     /// <summary>Per-direction parsing state; survives switches between raw and TLS streams.</summary>
-    private sealed class DirectionState
+    private sealed class DirectionState(ExchangeTracker tracker)
     {
         public readonly byte[] ReadBuffer = new byte[65536];
-        public readonly byte[] ReassemblyBuffer = new byte[262144]; // 256 KB for TDS packet reassembly
-        public int ReassemblyLen;
-        public readonly TdsMessageAssembler Assembler = new();
-
-        // Tracks TDS packet boundaries of bytes written to a TLS stream (see WritePacketAlignedAsync).
-        public int WritePacketPos;
-        public int WritePacketLen;
-        public bool WriteUnframed;
+        public readonly ExchangeTracker Exchanges = tracker;
+        public readonly TraceDecoder Decoder = new();
+        public readonly FrameWriter Writer = new();
     }
 
     /// <summary>Called per complete TDS packet; return true to stop forwarding after the current read.</summary>
@@ -264,9 +238,9 @@ public sealed class TdsProxy
             Console.WriteLine("[WARN] Logs and dump files will contain decrypted traffic, including credentials in Login7 packets.");
         }
 
-        _listener = new TcpListener(IPAddress.Any, _options.ListenPort);
+        _listener = new TcpListener(_options.ListenAddress, _options.ListenPort);
         _listener.Start();
-        Console.WriteLine($"[INFO] TDSAnalyzer listening on port {_options.ListenPort}");
+        Console.WriteLine($"[INFO] TDSAnalyzer listening on port {BoundPort}");
         Console.WriteLine($"[INFO] Forwarding to {_options.ServerHost}:{_options.ServerPort}");
         Console.WriteLine($"[INFO] Press Ctrl+C to stop.");
         Console.WriteLine();
@@ -332,8 +306,9 @@ public sealed class TdsProxy
             using NetworkStream serverStream = serverTcp.GetStream();
 
             var ctx = new ConnectionContext(connTag, dumpStream, dumpLock, log);
-            var clientToServerState = new DirectionState();
-            var serverToClientState = new DirectionState();
+            var tracker = new ExchangeTracker();
+            var clientToServerState = new DirectionState(tracker);
+            var serverToClientState = new DirectionState(tracker);
 
             if (_options.TlsIntercept)
                 await RunTlsInterceptAsync(clientTcp, clientStream, serverStream, ctx, clientToServerState, serverToClientState);
@@ -614,7 +589,7 @@ public sealed class TdsProxy
 
                 // Forward immediately — zero processing delay
                 if (destination is SslStream)
-                    await WritePacketAlignedAsync(destination, state, readBuffer.AsMemory(0, bytesRead), _cancellationToken);
+                    await state.Writer.WriteAsync(destination, readBuffer.AsMemory(0, bytesRead), _cancellationToken);
                 else
                     await destination.WriteAsync(readBuffer.AsMemory(0, bytesRead), _cancellationToken);
                 await destination.FlushAsync(_cancellationToken);
@@ -630,9 +605,17 @@ public sealed class TdsProxy
                 // Parse complete TDS packets and accumulate their log lines.
                 // Always enqueue (even when empty) so the sequence advances
                 // and never blocks the other direction.
-                var blockLines = new List<string>(8);
-                bool stop = AccumulateAndParseTds(state, bytesRead, direction, ctx.ConnTag, arrivalTime, blockLines, observer);
-                log.WriteOrdered(sequence, blockLines);
+                var packets = state.Decoder.Feed(readBuffer, 0, bytesRead);
+                bool stop = false;
+                if (observer != null)
+                    foreach (var packet in packets)
+                        if (packet.Header is { } header)
+                            stop |= observer(header, packet.Payload, 0, packet.Payload.Length);
+
+                string label = direction == PacketDirection.ClientToServer ? "CLIENT --> SERVER" : "SERVER --> CLIENT";
+                string prefix = $"[{Timestamp(arrivalTime)}] [{ctx.ConnTag}] {label}";
+                log.WriteOrdered(sequence, packets.SelectMany(packet =>
+                    TraceRenderer.Render(packet, prefix, _options.HexDump, state.Exchanges)));
                 if (stop)
                     return true;
             }
@@ -642,169 +625,6 @@ public sealed class TdsProxy
             // Normal on connection close or cancellation
         }
         return false;
-    }
-
-    /// <summary>
-    /// Writes <paramref name="chunk"/> to a TLS stream with one <c>Write</c> (one TLS record) per
-    /// TDS packet. SslStream coalesces several received records into a single read, and clients
-    /// such as SNI reject a TLS record that holds more than one TDS packet, whereas SQL Server
-    /// always emits one packet per record. A chunk ending mid-packet is written as-is and the
-    /// remainder follows with the next chunk. Malformed headers disable alignment.
-    /// </summary>
-    private static async Task WritePacketAlignedAsync(Stream destination, DirectionState state, ReadOnlyMemory<byte> chunk, CancellationToken ct)
-    {
-        if (state.WriteUnframed)
-        {
-            await destination.WriteAsync(chunk, ct);
-            return;
-        }
-
-        int start = 0;
-        int pos = 0;
-        while (pos < chunk.Length)
-        {
-            if (state.WritePacketPos < 4)
-            {
-                byte b = chunk.Span[pos];
-                if (state.WritePacketPos == 2)
-                    state.WritePacketLen = b << 8;
-                else if (state.WritePacketPos == 3)
-                {
-                    state.WritePacketLen |= b;
-                    if (state.WritePacketLen < 8)
-                    {
-                        state.WriteUnframed = true;
-                        await destination.WriteAsync(chunk.Slice(start), ct);
-                        return;
-                    }
-                }
-                state.WritePacketPos++;
-                pos++;
-                continue;
-            }
-
-            int take = Math.Min(state.WritePacketLen - state.WritePacketPos, chunk.Length - pos);
-            pos += take;
-            state.WritePacketPos += take;
-            if (state.WritePacketPos >= state.WritePacketLen)
-            {
-                await destination.WriteAsync(chunk.Slice(start, pos - start), ct);
-                start = pos;
-                state.WritePacketPos = 0;
-            }
-        }
-
-        if (start < chunk.Length)
-            await destination.WriteAsync(chunk.Slice(start), ct);
-    }
-
-    /// <summary>
-    /// Appends the bytes just read (<c>state.ReadBuffer</c>) to the reassembly buffer, then
-    /// extracts any complete TDS packets found and appends their human-readable log lines to
-    /// <paramref name="output"/>. Leftover bytes (a partial packet waiting for more data) stay
-    /// in <c>state.ReassemblyBuffer</c> and <c>state.ReassemblyLen</c> is updated. All header
-    /// lines use <paramref name="arrivalTime"/> so timestamps reflect when bytes arrived
-    /// at the proxy, not when the parser happened to flush them. Returns true when
-    /// <paramref name="observer"/> asked to stop after this chunk.
-    /// </summary>
-    private bool AccumulateAndParseTds(DirectionState state, int dataLength, PacketDirection direction, string connTag, DateTime arrivalTime, List<string> output, PacketObserver? observer)
-    {
-        byte[] data = state.ReadBuffer;
-        byte[] reassemblyBuffer = state.ReassemblyBuffer;
-        int reassemblyLen = state.ReassemblyLen;
-        TdsMessageAssembler assembler = state.Assembler;
-        bool stop = false;
-
-        // Append new data to the reassembly buffer
-        if (reassemblyLen + dataLength > reassemblyBuffer.Length)
-        {
-            // Overflow — discard buffer and reset (should not happen with well-framed TDS)
-            output.Add($"  [{connTag}] [WARN] Reassembly buffer overflow, resetting ({direction})");
-            reassemblyLen = 0;
-        }
-        Array.Copy(data, 0, reassemblyBuffer, reassemblyLen, dataLength);
-        reassemblyLen += dataLength;
-
-        // Extract complete TDS packets
-        int consumed = 0;
-        while (consumed + TdsPacketHeader.HeaderSize <= reassemblyLen)
-        {
-            var header = TdsPacketHeader.TryParse(reassemblyBuffer.AsSpan(consumed, TdsPacketHeader.HeaderSize));
-            if (header is null)
-            {
-                // Cannot parse header at all — reset
-                state.ReassemblyLen = 0;
-                return stop;
-            }
-
-            // Validate the header looks like a legitimate TDS packet
-            if (!IsKnownTdsType(header.Type) || header.Length < TdsPacketHeader.HeaderSize || header.Length > 65535)
-            {
-                string dirLabel = direction == PacketDirection.ClientToServer ? "CLIENT --> SERVER" : "SERVER --> CLIENT";
-                // Detect TLS ApplicationData (0x17) — this is the encrypted Login7/SSPI payload
-                if (header.Type == 0x17)
-                    output.Add($"[{Timestamp(arrivalTime)}] [{connTag}] {dirLabel} | TLS ApplicationData (encrypted Login7/SSPI) — {reassemblyLen - consumed} bytes");
-                else
-                    output.Add($"[{Timestamp(arrivalTime)}] [{connTag}] {dirLabel} | [PARSE] Unrecognized data (type=0x{header.Type:X2}, len={header.Length}), skipping until resync");
-                state.ReassemblyLen = 0;
-                return stop;
-            }
-
-            int totalLength = header.Length;
-            if (consumed + totalLength > reassemblyLen)
-                break; // Incomplete packet — wait for more data
-
-            // Complete TDS packet found — emit header + parsed body lines into
-            // the shared output buffer. The whole buffer is flushed atomically
-            // by the caller via WriteOrdered(sequence, output).
-            string dir = direction == PacketDirection.ClientToServer ? "CLIENT --> SERVER" : "SERVER --> CLIENT";
-            output.Add($"[{Timestamp(arrivalTime)}] [{connTag}] {dir} | {header}");
-
-            int payloadLength = totalLength - TdsPacketHeader.HeaderSize;
-            if (payloadLength > 0)
-            {
-                try
-                {
-                    foreach (string line in assembler.ProcessPacket(header, reassemblyBuffer, consumed + TdsPacketHeader.HeaderSize, payloadLength))
-                        output.Add($"  [{connTag}] {line}");
-                }
-                catch
-                {
-                    // Best-effort parsing — swallow errors without affecting the proxy
-                }
-            }
-
-            if (observer is not null)
-            {
-                try { stop |= observer(header, reassemblyBuffer, consumed + TdsPacketHeader.HeaderSize, payloadLength); }
-                catch { /* an observer failure must never affect forwarding */ }
-            }
-
-            consumed += totalLength;
-        }
-
-        // Compact: shift unconsumed bytes to front of buffer
-        int remaining = reassemblyLen - consumed;
-        if (consumed > 0 && remaining > 0)
-            Buffer.BlockCopy(reassemblyBuffer, consumed, reassemblyBuffer, 0, remaining);
-
-        state.ReassemblyLen = remaining;
-        return stop;
-    }
-
-    private static bool IsKnownTdsType(byte type) =>
-        type is >= 0x01 and <= 0x12;
-
-    private static void WriteHexDump(byte[] data, int offset, int length, ConnectionLogger log)
-    {
-        const int bytesPerLine = 16;
-        for (int i = 0; i < length; i += bytesPerLine)
-        {
-            int lineLen = Math.Min(bytesPerLine, length - i);
-            string hex = string.Join(" ", data.Skip(offset + i).Take(lineLen).Select(b => $"{b:X2}"));
-            string ascii = new string(data.Skip(offset + i).Take(lineLen).Select(b => b >= 32 && b < 127 ? (char)b : '.').ToArray());
-            log.WriteLine($"    {i:X4}  {hex,-47}  {ascii}");
-        }
     }
 
     private static async Task WriteDumpEntryAsync(FileStream dumpStream, PacketDirection direction, ReadOnlyMemory<byte> packet, DateTime arrivalTime)
